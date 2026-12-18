@@ -1,7 +1,8 @@
 // Swappr: swap two windows in one move.
 //  - Drag any window and drop it on the round badge shown over another window.
-//  - Or click the small lip on the left edge of the main screen: a map of all screens and their
+//  - Or click the small lip on the edge of the main screen: a glass map of all screens and their
 //    windows opens, and windows can be dragged onto each other (swap) or onto a screen (move) there.
+//  - Right-click the lip (or use the tray menu) to customize: theme, accent, lip style, size, side.
 //  - Ctrl+Alt+S (or double-click the tray icon) swaps the last pair back.
 // C# 5 on purpose: builds with the csc.exe that ships with Windows (see build.bat).
 using System;
@@ -25,6 +26,8 @@ namespace Swappr
     {
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
         [StructLayout(LayoutKind.Sequential)] public struct MONITORINFO { public int cbSize; public RECT rcMonitor, rcWork; public uint dwFlags; }
 
         public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time);
@@ -58,9 +61,16 @@ namespace Swappr
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+        [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT pos, ref SIZE size, IntPtr src, ref POINT srcPos, int key, ref BLENDFUNCTION blend, int flags);
+        [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr obj);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v, int size);
-        [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int v, int size);
         [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr mon, int type, out uint dpiX, out uint dpiY);
         [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
         [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
@@ -333,11 +343,16 @@ namespace Swappr
         }
     }
 
-    // swappr.ini next to the exe: only remembers where the lip sits.
+    // swappr.ini next to the exe: the look and where the lip sits.
     static class Settings
     {
         static readonly string path = Path.Combine(Application.StartupPath, "swappr.ini");
         public static float LipY = 0.35f;
+        public static string Theme = "Glass";
+        public static int Accent = 0;
+        public static string LipStyle = "Island";
+        public static int LipSize = 1;      // 0 small, 1 medium, 2 large
+        public static bool RightSide = false;
 
         public static void Load()
         {
@@ -346,10 +361,16 @@ namespace Swappr
                 if (!File.Exists(path)) return;
                 foreach (string line in File.ReadAllLines(path))
                 {
-                    string[] kv = line.Split('=');
-                    float f;
-                    if (kv.Length == 2 && kv[0].Trim() == "lipY" && float.TryParse(kv[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out f))
-                        LipY = Math.Max(0f, Math.Min(1f, f));
+                    int eq = line.IndexOf('=');
+                    if (eq < 0) continue;
+                    string k = line.Substring(0, eq).Trim(), v = line.Substring(eq + 1).Trim();
+                    float f; int i;
+                    if (k == "lipY" && float.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out f)) LipY = Math.Max(0f, Math.Min(1f, f));
+                    else if (k == "theme") Theme = v;
+                    else if (k == "accent" && int.TryParse(v, out i)) Accent = i;
+                    else if (k == "lip") LipStyle = v;
+                    else if (k == "size" && int.TryParse(v, out i)) LipSize = Math.Max(0, Math.Min(2, i));
+                    else if (k == "side") RightSide = v == "right";
                 }
             }
             catch { }
@@ -357,18 +378,104 @@ namespace Swappr
 
         public static void Save()
         {
-            try { File.WriteAllText(path, "lipY=" + LipY.ToString("0.0000", CultureInfo.InvariantCulture) + Environment.NewLine); } catch { }
+            try
+            {
+                File.WriteAllText(path,
+                    "lipY=" + LipY.ToString("0.0000", CultureInfo.InvariantCulture) + Environment.NewLine +
+                    "theme=" + Theme + Environment.NewLine +
+                    "accent=" + Accent + Environment.NewLine +
+                    "lip=" + LipStyle + Environment.NewLine +
+                    "size=" + LipSize + Environment.NewLine +
+                    "side=" + (RightSide ? "right" : "left") + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
+    class Theme
+    {
+        public string Name;
+        public Color Tint, Text, Sub, Tile, TileHot, Line, Stroke, Swatch;
+        public int Hi;
+        public bool Light, Aurora;
+        public float Sat;
+    }
+
+    static class Look
+    {
+        public static readonly Theme[] Themes =
+        {
+            new Theme { Name = "Glass", Tint = Color.FromArgb(118, 18, 18, 26), Text = Color.FromArgb(246, 246, 250), Sub = Color.FromArgb(170, 174, 190),
+                        Tile = Color.FromArgb(30, 255, 255, 255), TileHot = Color.FromArgb(58, 255, 255, 255), Line = Color.FromArgb(42, 255, 255, 255),
+                        Stroke = Color.FromArgb(78, 255, 255, 255), Hi = 36, Sat = 1.55f, Swatch = Color.FromArgb(70, 74, 92) },
+            new Theme { Name = "Frost", Tint = Color.FromArgb(150, 246, 247, 251), Text = Color.FromArgb(20, 20, 28), Sub = Color.FromArgb(92, 96, 112),
+                        Tile = Color.FromArgb(110, 255, 255, 255), TileHot = Color.FromArgb(185, 255, 255, 255), Line = Color.FromArgb(34, 0, 0, 0),
+                        Stroke = Color.FromArgb(160, 255, 255, 255), Hi = 80, Light = true, Sat = 1.35f, Swatch = Color.FromArgb(238, 240, 246) },
+            new Theme { Name = "Midnight", Tint = Color.FromArgb(172, 10, 16, 40), Text = Color.FromArgb(236, 240, 255), Sub = Color.FromArgb(140, 154, 196),
+                        Tile = Color.FromArgb(34, 140, 170, 255), TileHot = Color.FromArgb(62, 140, 170, 255), Line = Color.FromArgb(50, 150, 180, 255),
+                        Stroke = Color.FromArgb(66, 150, 180, 255), Hi = 26, Sat = 1.45f, Swatch = Color.FromArgb(24, 36, 82) },
+            new Theme { Name = "Obsidian", Tint = Color.FromArgb(236, 10, 10, 12), Text = Color.FromArgb(240, 240, 242), Sub = Color.FromArgb(140, 140, 150),
+                        Tile = Color.FromArgb(22, 255, 255, 255), TileHot = Color.FromArgb(44, 255, 255, 255), Line = Color.FromArgb(30, 255, 255, 255),
+                        Stroke = Color.FromArgb(44, 255, 255, 255), Hi = 14, Sat = 1f, Swatch = Color.FromArgb(10, 10, 12) },
+            new Theme { Name = "Aurora", Tint = Color.FromArgb(124, 16, 14, 28), Text = Color.FromArgb(246, 246, 250), Sub = Color.FromArgb(176, 176, 196),
+                        Tile = Color.FromArgb(30, 255, 255, 255), TileHot = Color.FromArgb(58, 255, 255, 255), Line = Color.FromArgb(44, 255, 255, 255),
+                        Stroke = Color.FromArgb(82, 255, 255, 255), Hi = 34, Sat = 1.6f, Aurora = true, Swatch = Color.FromArgb(120, 84, 214) },
+        };
+
+        public static readonly string[] AccentNames = { "Coral", "Azure", "Violet", "Mint", "Amber", "Rose", "Pearl" };
+        public static readonly Color[] Accents =
+        {
+            Color.FromArgb(232, 96, 82), Color.FromArgb(64, 136, 255), Color.FromArgb(146, 98, 255), Color.FromArgb(28, 196, 140),
+            Color.FromArgb(247, 166, 30), Color.FromArgb(246, 70, 110), Color.FromArgb(228, 232, 240),
+        };
+
+        public static Theme Cur
+        {
+            get
+            {
+                foreach (Theme t in Themes) if (t.Name == Settings.Theme) return t;
+                return Themes[0];
+            }
+        }
+
+        public static Color Acc { get { return Accents[Settings.Accent >= 0 && Settings.Accent < Accents.Length ? Settings.Accent : 0]; } }
+
+        public static Color OnAccent(Color c)
+        {
+            double l = (0.299 * c.R + 0.587 * c.G + 0.114 * c.B) / 255.0;
+            return l > 0.66 ? Color.FromArgb(22, 22, 28) : Color.White;
+        }
+
+        public static float SizeFactor { get { return Settings.LipSize == 0 ? 0.8f : (Settings.LipSize == 2 ? 1.3f : 1f); } }
+
+        public static Color Mix(Color a, Color b, float t)
+        {
+            t = Math.Max(0f, Math.Min(1f, t));
+            return Color.FromArgb((int)(a.A + (b.A - a.A) * t), (int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+        }
+    }
+
+    static class Fonts
+    {
+        static float cached = -1;
+        public static Font Title, Body, Small, Label;
+
+        public static void Ensure(float s)
+        {
+            if (Math.Abs(s - cached) < 0.01f) return;
+            cached = s;
+            Title = new Font("Segoe UI Semibold", 15f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            Body = new Font("Segoe UI", 12.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            Small = new Font("Segoe UI", 11.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            Label = new Font("Segoe UI Semibold", 10.5f * s, FontStyle.Regular, GraphicsUnit.Pixel);
         }
     }
 
     static class Art
     {
-        public static readonly Color Accent = Color.FromArgb(226, 93, 80);
-        public static readonly Color Ink = Color.FromArgb(24, 24, 31);
-
         public static void Arrows(Graphics g, float x, float y, float size, Color c)
         {
-            using (Pen p = new Pen(c, Math.Max(1.6f, size / 14f)))
+            using (Pen p = new Pen(c, Math.Max(1.4f, size / 14f)))
             {
                 p.StartCap = LineCap.Round;
                 p.CustomEndCap = new AdjustableArrowCap(2.6f, 2.6f, true);
@@ -384,7 +491,9 @@ namespace Swappr
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                using (SolidBrush b = new SolidBrush(Accent)) g.FillEllipse(b, 1, 1, 30, 30);
+                using (GraphicsPath p = Round(new RectangleF(1, 1, 30, 30), 9))
+                using (LinearGradientBrush b = new LinearGradientBrush(new Rectangle(0, 0, 32, 32), Color.FromArgb(60, 60, 74), Color.FromArgb(16, 16, 22), 90f))
+                    g.FillPath(b, p);
                 Arrows(g, 0, 0, 32, Color.White);
             }
             return Icon.FromHandle(bmp.GetHicon());
@@ -401,17 +510,235 @@ namespace Swappr
             p.CloseFigure();
             return p;
         }
+
+        public static void Fill(Graphics g, RectangleF r, float rad, Color c)
+        {
+            using (GraphicsPath p = Round(r, rad)) using (SolidBrush b = new SolidBrush(c)) g.FillPath(b, p);
+        }
+
+        public static void Stroke(Graphics g, RectangleF r, float rad, Color c, float w)
+        {
+            using (GraphicsPath p = Round(r, rad)) using (Pen pen = new Pen(c, w)) g.DrawPath(pen, p);
+        }
+
+        public static void Text(Graphics g, string s, Font f, Color c, RectangleF r, StringAlignment h)
+        {
+            using (SolidBrush b = new SolidBrush(c))
+            using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+            {
+                sf.Alignment = h;
+                sf.LineAlignment = StringAlignment.Center;
+                sf.Trimming = StringTrimming.EllipsisCharacter;
+                g.DrawString(s, f, b, r, sf);
+            }
+        }
     }
 
-    // A borderless, never-activating, always-on-top window.
-    class Floating : Form
+    static class Icons
     {
-        public Floating()
+        static Pen P(Color c, float w) { Pen p = new Pen(c, w); p.StartCap = p.EndCap = LineCap.Round; p.LineJoin = LineJoin.Round; return p; }
+
+        public static void Sliders(Graphics g, RectangleF r, Color c, float s)
+        {
+            float[] knob = { 0.64f, 0.36f, 0.56f };
+            using (Pen p = P(c, 1.6f * s))
+            using (SolidBrush b = new SolidBrush(c))
+                for (int i = 0; i < 3; i++)
+                {
+                    float y = r.Y + r.Height * (0.31f + 0.19f * i);
+                    g.DrawLine(p, r.X + r.Width * 0.24f, y, r.Right - r.Width * 0.24f, y);
+                    float d = 5.2f * s, x = r.X + r.Width * knob[i];
+                    g.FillEllipse(b, x - d / 2, y - d / 2, d, d);
+                }
+        }
+
+        public static void Undo(Graphics g, RectangleF r, Color c, float s)
+        {
+            float rad = r.Width * 0.22f;
+            RectangleF a = new RectangleF(r.X + r.Width / 2 - rad, r.Y + r.Height / 2 - rad, rad * 2, rad * 2);
+            using (Pen p = P(c, 1.6f * s))
+            {
+                p.CustomStartCap = new AdjustableArrowCap(3.2f, 3.2f, true);
+                g.DrawArc(p, a, 200, 280);
+            }
+        }
+
+        public static void Chevron(Graphics g, RectangleF r, Color c, float s, bool left)
+        {
+            float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, d = r.Width * 0.14f;
+            float dir = left ? 1 : -1;
+            using (Pen p = P(c, 1.8f * s))
+                g.DrawLines(p, new PointF[] { new PointF(cx + d * dir, cy - d * 1.8f), new PointF(cx - d * dir, cy), new PointF(cx + d * dir, cy + d * 1.8f) });
+        }
+    }
+
+    // Frosted glass: a blurred copy of what is behind the window, tinted and lit.
+    static class Glass
+    {
+        static Bitmap noise;
+
+        public static Bitmap Capture(Rectangle r)
+        {
+            Bitmap b = new Bitmap(Math.Max(1, r.Width), Math.Max(1, r.Height), PixelFormat.Format32bppArgb);
+            try { using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Location, Point.Empty, b.Size); } catch { }
+            return b;
+        }
+
+        // Shrink, then box-blur three times: a cheap, smooth, strong blur.
+        public static Bitmap Blur(Bitmap raw)
+        {
+            int w = Math.Max(2, raw.Width / 8), h = Math.Max(2, raw.Height / 8);
+            Bitmap small = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(small))
+            using (ImageAttributes ia = new ImageAttributes())
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                ia.SetWrapMode(WrapMode.TileFlipXY);
+                g.DrawImage(raw, new Rectangle(0, 0, w, h), 0, 0, raw.Width, raw.Height, GraphicsUnit.Pixel, ia);
+            }
+            BoxBlur(small, 2, 3);
+            return small;
+        }
+
+        public static Bitmap Upscale(Bitmap small, Size size, float sat)
+        {
+            Bitmap big = new Bitmap(Math.Max(1, size.Width), Math.Max(1, size.Height), PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(big))
+            using (ImageAttributes ia = new ImageAttributes())
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                g.PixelOffsetMode = PixelOffsetMode.Half;
+                ia.SetWrapMode(WrapMode.TileFlipXY);
+                ia.SetColorMatrix(Saturation(sat));
+                g.DrawImage(small, new Rectangle(0, 0, big.Width, big.Height), 0, 0, small.Width, small.Height, GraphicsUnit.Pixel, ia);
+            }
+            return big;
+        }
+
+        static ColorMatrix Saturation(float s)
+        {
+            float sr = (1 - s) * 0.2126f, sg = (1 - s) * 0.7152f, sb = (1 - s) * 0.0722f;
+            return new ColorMatrix(new float[][]
+            {
+                new float[] { sr + s, sr, sr, 0, 0 },
+                new float[] { sg, sg + s, sg, 0, 0 },
+                new float[] { sb, sb, sb + s, 0, 0 },
+                new float[] { 0, 0, 0, 1, 0 },
+                new float[] { 0, 0, 0, 0, 1 },
+            });
+        }
+
+        static void BoxBlur(Bitmap b, int r, int passes)
+        {
+            int w = b.Width, h = b.Height;
+            BitmapData d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
+            int[] a = new int[w * h], t = new int[w * h];
+            Marshal.Copy(d.Scan0, a, 0, a.Length);
+            for (int p = 0; p < passes; p++) { Pass(a, t, w, h, r, true); Pass(t, a, w, h, r, false); }
+            Marshal.Copy(a, 0, d.Scan0, a.Length);
+            b.UnlockBits(d);
+        }
+
+        static void Pass(int[] src, int[] dst, int w, int h, int r, bool horiz)
+        {
+            int lines = horiz ? h : w, len = horiz ? w : h;
+            for (int l = 0; l < lines; l++)
+                for (int i = 0; i < len; i++)
+                {
+                    int sa = 0, sr = 0, sg = 0, sb = 0, n = 0;
+                    for (int j = i - r; j <= i + r; j++)
+                    {
+                        int jj = j < 0 ? 0 : (j >= len ? len - 1 : j);
+                        int c = horiz ? src[l * w + jj] : src[jj * w + l];
+                        sa += (c >> 24) & 255; sr += (c >> 16) & 255; sg += (c >> 8) & 255; sb += c & 255; n++;
+                    }
+                    int v = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
+                    if (horiz) dst[l * w + i] = v; else dst[i * w + l] = v;
+                }
+        }
+
+        static Bitmap Noise()
+        {
+            if (noise != null) return noise;
+            noise = new Bitmap(96, 96, PixelFormat.Format32bppArgb);
+            Random rnd = new Random(7);
+            for (int y = 0; y < 96; y++)
+                for (int x = 0; x < 96; x++)
+                {
+                    int v = rnd.Next(256);
+                    noise.SetPixel(x, y, Color.FromArgb(rnd.Next(3, 10), v, v, v));
+                }
+            return noise;
+        }
+
+        // Paint the glass inside path. glass = the frosted backdrop, sized to r (null = solid fallback).
+        public static void Fill(Graphics g, GraphicsPath path, RectangleF r, Bitmap glass, Theme t, Color acc)
+        {
+            if (glass != null)
+                using (TextureBrush tb = new TextureBrush(glass, WrapMode.Clamp))
+                {
+                    tb.TranslateTransform(r.X, r.Y);
+                    g.FillPath(tb, path);
+                }
+            Color tint = glass != null ? t.Tint : Color.FromArgb(Math.Max((int)t.Tint.A, 238), t.Tint);
+            using (SolidBrush b = new SolidBrush(tint)) g.FillPath(b, path);
+            if (t.Aurora)
+            {
+                using (LinearGradientBrush lg = new LinearGradientBrush(new RectangleF(r.X - 1, r.Y - 1, r.Width + 2, r.Height + 2), Color.FromArgb(120, acc), Color.FromArgb(0, acc), 40f))
+                    g.FillPath(lg, path);
+                Color second = Color.FromArgb(acc.B, acc.R, acc.G); // a rotated hue for the far corner
+                using (LinearGradientBrush lg = new LinearGradientBrush(new RectangleF(r.X - 1, r.Y - 1, r.Width + 2, r.Height + 2), Color.FromArgb(0, second), Color.FromArgb(70, second), 40f))
+                    g.FillPath(lg, path);
+            }
+            using (TextureBrush nb = new TextureBrush(Noise())) g.FillPath(nb, path);
+            Region old = g.Clip;
+            g.SetClip(new RectangleF(r.X, r.Y, r.Width, r.Height * 0.45f), CombineMode.Intersect);
+            using (LinearGradientBrush hl = new LinearGradientBrush(new RectangleF(r.X, r.Y - 1, r.Width, r.Height * 0.45f + 2),
+                Color.FromArgb(t.Hi, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
+                g.FillPath(hl, path);
+            g.Clip = old;
+            using (Pen p = new Pen(t.Stroke, 1f)) g.DrawPath(p, path);
+        }
+
+        // Soft drop shadow around r, drawn into a bitmap the size of the whole window.
+        public static Bitmap Shadow(Size size, RectangleF r, float radius, float spread, bool light)
+        {
+            Bitmap b = new Bitmap(Math.Max(1, size.Width), Math.Max(1, size.Height), PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                int n = Math.Max(4, (int)spread);
+                for (int i = n; i >= 1; i--)
+                {
+                    float f = 1f - (float)i / (n + 1);
+                    int a = Math.Max(1, (int)(f * f * (light ? 14 : 24)));
+                    RectangleF q = r;
+                    q.Inflate(i, i);
+                    q.Offset(0, spread * 0.25f);
+                    using (GraphicsPath p = Art.Round(q, radius + i))
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(a, 0, 0, 0)))
+                        g.FillPath(br, p);
+                }
+            }
+            return b;
+        }
+    }
+
+    // A borderless, never-activating, always-on-top window with per-pixel alpha (UpdateLayeredWindow).
+    class LayerWindow : Form
+    {
+        Bitmap frame;
+        byte alpha = 255;
+        int fadeStep;
+        System.Windows.Forms.Timer fade;
+        public bool ExcludedFromCapture;
+
+        public LayerWindow()
         {
             FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false; // topmost comes from WS_EX_TOPMOST; TopMost=true would activate the window
+            ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
-            DoubleBuffered = true;
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -421,14 +748,91 @@ namespace Swappr
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x08000000 | 0x80 | 0x8; // NOACTIVATE | TOOLWINDOW | TOPMOST
+                cp.ExStyle |= 0x80000 | 0x08000000 | 0x80 | 0x8; // LAYERED | NOACTIVATE | TOOLWINDOW | TOPMOST
                 return cp;
             }
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            // Leave this window out of screen captures, so the glass can re-read what is behind it.
+            try { ExcludedFromCapture = Native.SetWindowDisplayAffinity(Handle, 0x11); } catch { ExcludedFromCapture = false; }
+        }
+
+        protected virtual void Render(Graphics g, Size size) { }
+
+        public Bitmap RenderBitmap()
+        {
+            Bitmap b = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                Render(g, b.Size);
+            }
+            return b;
+        }
+
+        public void Redraw()
+        {
+            Bitmap b = RenderBitmap();
+            if (frame != null) frame.Dispose();
+            frame = b;
+            Push();
+        }
+
+        void Push()
+        {
+            if (frame == null) return;
+            IntPtr hwnd = Handle; // creates the handle if needed
+            IntPtr screen = Native.GetDC(IntPtr.Zero), mem = Native.CreateCompatibleDC(screen), hb = IntPtr.Zero, old = IntPtr.Zero;
+            try
+            {
+                hb = frame.GetHbitmap(Color.FromArgb(0));
+                old = Native.SelectObject(mem, hb);
+                Native.SIZE sz; sz.cx = frame.Width; sz.cy = frame.Height;
+                Native.POINT src; src.X = 0; src.Y = 0;
+                Native.POINT dst; dst.X = Left; dst.Y = Top;
+                Native.BLENDFUNCTION bf; bf.BlendOp = 0; bf.BlendFlags = 0; bf.SourceConstantAlpha = alpha; bf.AlphaFormat = 1;
+                Native.UpdateLayeredWindow(hwnd, screen, ref dst, ref sz, mem, ref src, 0, ref bf, 2);
+            }
+            finally
+            {
+                if (old != IntPtr.Zero) Native.SelectObject(mem, old);
+                if (hb != IntPtr.Zero) Native.DeleteObject(hb);
+                Native.DeleteDC(mem);
+                Native.ReleaseDC(IntPtr.Zero, screen);
+            }
+        }
+
+        public void FadeIn()
+        {
+            if (fade == null)
+            {
+                fade = new System.Windows.Forms.Timer();
+                fade.Interval = 15;
+                fade.Tick += delegate
+                {
+                    fadeStep++;
+                    float t = Math.Min(1f, fadeStep / 9f);
+                    t = 1 - (1 - t) * (1 - t) * (1 - t);
+                    alpha = (byte)(255 * t);
+                    Push();
+                    if (fadeStep >= 9) fade.Stop();
+                };
+            }
+            fadeStep = 0;
+            alpha = 0;
+            Push();
+            fade.Start();
+        }
+
         public void ShowQuiet()
         {
-            if (!Visible) { Show(); }
+            if (frame == null) Redraw(); else Push();
+            if (!Visible) Show();
             Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         }
 
@@ -441,25 +845,34 @@ namespace Swappr
     }
 
     // The round drop target drawn in the middle of each other visible window while a drag is going on.
-    class Badge : Floating
+    class Badge : LayerWindow
     {
         public readonly IntPtr Target;
+        readonly int d, m;
         bool hot;
+        Bitmap glass, shadow;
 
-        public Badge(IntPtr target, Native.RECT f, int size)
+        public Badge(IntPtr target, Native.RECT f, int d)
         {
             Target = target;
-            BackColor = Art.Ink;
+            this.d = d;
+            m = (int)(d * 0.24f);
+            int size = d + 2 * m;
             Bounds = new Rectangle((f.L + f.R) / 2 - size / 2, (f.T + f.B) / 2 - size / 2, size, size);
-            GraphicsPath p = new GraphicsPath();
-            p.AddEllipse(0, 0, size, size);
-            Region = new Region(p);
+        }
+
+        public void Prepare()
+        {
+            using (Bitmap raw = Glass.Capture(new Rectangle(Left + m, Top + m, d, d)))
+            using (Bitmap small = Glass.Blur(raw))
+                glass = Glass.Upscale(small, new Size(d, d), Look.Cur.Sat);
+            shadow = Glass.Shadow(Size, new RectangleF(m, m, d, d), d / 2f, m * 0.8f, Look.Cur.Light);
         }
 
         public bool Contains(Native.POINT pt)
         {
             Rectangle r = ScreenRect();
-            int cx = r.Left + r.Width / 2, cy = r.Top + r.Height / 2, rad = r.Width / 2 + 6;
+            int cx = r.Left + r.Width / 2, cy = r.Top + r.Height / 2, rad = d / 2 + 6;
             long dx = pt.X - cx, dy = pt.Y - cy;
             return dx * dx + dy * dy <= (long)rad * rad;
         }
@@ -468,28 +881,146 @@ namespace Swappr
         {
             if (v == hot) return;
             hot = v;
-            Invalidate();
+            Redraw();
         }
 
-        protected override void OnPaint(PaintEventArgs e)
+        protected override void Render(Graphics g, Size size)
         {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            int s = Width;
-            float ring = Math.Max(2f, s / 36f);
-            using (SolidBrush b = new SolidBrush(hot ? Art.Accent : Art.Ink))
-                g.FillEllipse(b, 0, 0, s, s);
-            using (Pen p = new Pen(hot ? Color.White : Color.FromArgb(150, 255, 255, 255), ring))
-                g.DrawEllipse(p, ring / 2 + 1, ring / 2 + 1, s - ring - 2, s - ring - 2);
-            Art.Arrows(g, 0, 0, s, Color.White);
+            Theme th = Look.Cur;
+            Color acc = Look.Acc;
+            if (shadow != null) g.DrawImageUnscaled(shadow, 0, 0);
+            RectangleF r = new RectangleF(m, m, d, d);
+            using (GraphicsPath p = new GraphicsPath())
+            {
+                p.AddEllipse(r);
+                Glass.Fill(g, p, r, glass, th, acc);
+                if (hot) using (SolidBrush b = new SolidBrush(Color.FromArgb(225, acc))) g.FillPath(b, p);
+            }
+            RectangleF ring = r;
+            ring.Inflate(-d * 0.06f, -d * 0.06f);
+            using (Pen p = new Pen(hot ? Color.FromArgb(200, 255, 255, 255) : th.Line, Math.Max(1f, d / 60f))) g.DrawEllipse(p, ring);
+            Art.Arrows(g, r.X, r.Y, d, hot ? Look.OnAccent(acc) : th.Text);
         }
     }
 
-    // The small pill on the left edge of the main screen. Drag it up/down; click it to open the map.
-    class Lip : Floating
+    // The five lip shapes. edge = the screen edge x, cy = centre y, k = scale, t = 0 idle .. 1 hovered.
+    static class LipArt
+    {
+        public static readonly string[] Styles = { "Island", "Pill", "Tab", "Dot", "Line" };
+
+        static float L(float a, float b, float t) { return a + (b - a) * t; }
+
+        public static SizeF MaxSize(string st, float k)
+        {
+            switch (st)
+            {
+                case "Island": return new SizeF(28 * k, 90 * k);
+                case "Dot": return new SizeF(22 * k, 24 * k);
+                case "Tab": return new SizeF(18 * k, 56 * k);
+                case "Line": return new SizeF(8 * k, 100 * k);
+                default: return new SizeF(11 * k, 72 * k);
+            }
+        }
+
+        public static void Draw(Graphics g, string st, bool right, float edge, float cy, float k, float t, bool open, Theme th, Color acc)
+        {
+            float dir = right ? -1 : 1;
+            Color onAcc = Look.OnAccent(acc);
+            Color glassFill = th.Light ? Color.FromArgb(225, 250, 250, 253) : Color.FromArgb(220, 28, 28, 38);
+            Color glassLine = th.Light ? Color.FromArgb(40, 0, 0, 0) : Color.FromArgb(70, 255, 255, 255);
+
+            if (st == "Island")
+            {
+                // A detached black capsule with a small accent "camera" light, like a phone's island.
+                float w = L(15, 22, t) * k, h = L(60, 86, t) * k, gap = L(3, 4, t) * k;
+                float x = right ? edge - gap - w : edge + gap;
+                RectangleF r = new RectangleF(x, cy - h / 2, w, h);
+                if (open || t > 0.01f)
+                {
+                    RectangleF o = r;
+                    o.Inflate(2.5f * k, 2.5f * k);
+                    Art.Stroke(g, o, o.Width / 2, Color.FromArgb((int)((open ? 170 : 70) * Math.Max(t, open ? 1f : 0f)), acc), 1.5f * k);
+                }
+                using (GraphicsPath p = Art.Round(r, w / 2))
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(r.X - 1, r.Y - 1, r.Width + 2, r.Height + 2), Color.FromArgb(250, 22, 22, 28), Color.FromArgb(250, 4, 4, 6), 0f))
+                {
+                    g.FillPath(b, p);
+                    using (Pen pen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f)) g.DrawPath(pen, p);
+                }
+                float dd = 4.6f * k;
+                using (SolidBrush b = new SolidBrush(Color.FromArgb((int)L(150, 255, Math.Max(t, open ? 1 : 0)), acc)))
+                    g.FillEllipse(b, r.X + w / 2 - dd / 2, r.Y + w / 2 - dd / 2 + 1.5f * k, dd, dd);
+                if (t > 0.05f && w >= 14)
+                {
+                    float sz = w * 0.95f;
+                    Art.Arrows(g, r.X + w / 2 - sz / 2, cy - sz / 2 + 5 * k, sz, Color.FromArgb((int)(235 * t), 255, 255, 255));
+                }
+            }
+            else if (st == "Dot")
+            {
+                float d = L(10, 15, t) * k, gap = 5 * k;
+                float cx = edge + dir * (gap + d / 2);
+                for (int i = 3; i >= 1; i--)
+                {
+                    float gd = d + i * 4.5f * k * (0.5f + t * 0.5f);
+                    using (SolidBrush b = new SolidBrush(Color.FromArgb((int)((10 + 22 * t) / i), acc))) g.FillEllipse(b, cx - gd / 2, cy - gd / 2, gd, gd);
+                }
+                using (SolidBrush b = new SolidBrush(acc)) g.FillEllipse(b, cx - d / 2, cy - d / 2, d, d);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(90, 255, 255, 255))) g.FillEllipse(b, cx - d * 0.28f, cy - d * 0.38f, d * 0.42f, d * 0.3f);
+                if (open)
+                {
+                    float od = d + 6 * k;
+                    using (Pen p = new Pen(Color.FromArgb(220, th.Light ? Color.FromArgb(30, 30, 40) : Color.White), 1.4f * k)) g.DrawEllipse(p, cx - od / 2, cy - od / 2, od, od);
+                }
+            }
+            else if (st == "Tab")
+            {
+                float w = L(12, 16, t) * k, h = L(44, 54, t) * k, rad = 8 * k;
+                RectangleF r = right ? new RectangleF(edge - w, cy - h / 2, w + rad, h) : new RectangleF(edge - rad, cy - h / 2, w + rad, h);
+                Art.Fill(g, r, rad, open ? acc : glassFill);
+                Art.Stroke(g, r, rad, open ? Color.FromArgb(90, 255, 255, 255) : glassLine, 1f);
+                float cx = edge + dir * w / 2;
+                bool pointLeft = right ^ open;
+                Color c = open ? onAcc : Look.Mix(th.Light ? Color.FromArgb(110, 110, 125) : Color.FromArgb(170, 170, 185), acc, t);
+                Icons.Chevron(g, new RectangleF(cx - 7 * k, cy - 7 * k, 14 * k, 14 * k), c, k, pointLeft);
+            }
+            else if (st == "Line")
+            {
+                float w = L(3, 4.5f, t) * k, h = L(80, 98, t) * k;
+                RectangleF r = new RectangleF(edge - w, cy - h / 2, w * 2, h);
+                if (t > 0.01f || open)
+                {
+                    RectangleF gl = r;
+                    gl.Inflate(3.5f * k, 3 * k);
+                    Art.Fill(g, gl, gl.Width / 2, Color.FromArgb((int)(70 * Math.Max(t, open ? 1 : 0)), acc));
+                }
+                Art.Fill(g, r, w, Color.FromArgb((int)L(190, 255, t), acc));
+            }
+            else // Pill
+            {
+                float w = L(5, 9, t) * k, h = L(56, 70, t) * k;
+                RectangleF r = new RectangleF(edge - w, cy - h / 2, w * 2, h);
+                Art.Fill(g, r, w, open ? acc : glassFill);
+                Art.Stroke(g, r, w, open ? Color.FromArgb(90, 255, 255, 255) : glassLine, 1f);
+                if (t > 0.05f)
+                {
+                    float x = edge + dir * w / 2;
+                    using (Pen p = new Pen(Color.FromArgb((int)(255 * t), open ? onAcc : acc), Math.Max(1.5f, 2 * k)))
+                    {
+                        p.StartCap = p.EndCap = LineCap.Round;
+                        g.DrawLine(p, x, cy - h * 0.16f, x, cy + h * 0.16f);
+                    }
+                }
+            }
+        }
+    }
+
+    // The small handle on the edge of the main screen. Drag it up/down; click to open the map; right-click to customize.
+    class Lip : LayerWindow
     {
         readonly App app;
-        float s;
+        readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer();
+        float k, t, target;
         bool hover, down, dragging;
         int downY, downTop;
         public bool Open;
@@ -498,25 +1029,49 @@ namespace Swappr
         {
             this.app = app;
             Cursor = Cursors.Hand;
-            Place();
+            anim.Interval = 15;
+            anim.Tick += delegate { Step(); };
         }
 
-        int W { get { return (int)Math.Round((hover || Open || dragging ? 11 : 6) * s); } }
-        int H { get { return (int)Math.Round(64 * s); } }
-
-        public void Place()
+        public void Relayout()
         {
             Screen p = Screen.PrimaryScreen;
-            s = Win.Scale(p.Bounds);
-            Rectangle w = p.WorkingArea;
-            int top = w.Top + (int)Math.Round((w.Height - H) * Settings.LipY);
-            Bounds = new Rectangle(p.Bounds.Left, top, W, H);
-            Region = new Region(Art.Round(new RectangleF(-W, 0, W * 2, H), W));
-            Invalidate();
+            k = Win.Scale(p.Bounds) * Look.SizeFactor;
+            SizeF max = LipArt.MaxSize(Settings.LipStyle, k);
+            float margin = 7 * k;
+            int w = (int)Math.Ceiling(max.Width + margin), h = (int)Math.Ceiling(max.Height + 2 * margin);
+            Rectangle wa = p.WorkingArea;
+            int x = Settings.RightSide ? p.Bounds.Right - w : p.Bounds.Left;
+            int y = wa.Top + (int)Math.Round((wa.Height - h) * Settings.LipY);
+            Bounds = new Rectangle(x, y, w, h);
+            Redraw();
         }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Place(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; if (!down) Place(); base.OnMouseLeave(e); }
+        public void SetOpen(bool v) { Open = v; Kick(); }
+
+        void Kick()
+        {
+            target = hover || Open || dragging || down ? 1f : 0f;
+            if (!anim.Enabled) anim.Start();
+        }
+
+        void Step()
+        {
+            float d = target - t;
+            if (Math.Abs(d) < 0.02f) { t = target; anim.Stop(); }
+            else t += d * 0.3f;
+            Redraw();
+        }
+
+        protected override void Render(Graphics g, Size sz)
+        {
+            // Almost invisible fill: makes the whole small window clickable, not just the shape.
+            using (SolidBrush b = new SolidBrush(Color.FromArgb(1, 0, 0, 0))) g.FillRectangle(b, 0, 0, sz.Width, sz.Height);
+            LipArt.Draw(g, Settings.LipStyle, Settings.RightSide, Settings.RightSide ? sz.Width : 0, sz.Height / 2f, k, t, Open, Look.Cur, Look.Acc);
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { hover = true; Kick(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { hover = false; Kick(); base.OnMouseLeave(e); }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -529,13 +1084,13 @@ namespace Swappr
             if (down)
             {
                 int dy = Cursor.Position.Y - downY;
-                if (!dragging && Math.Abs(dy) > 3 * s) dragging = true;
+                if (!dragging && Math.Abs(dy) > 3 * k) { dragging = true; Kick(); }
                 if (dragging)
                 {
                     Rectangle w = Screen.PrimaryScreen.WorkingArea;
-                    int top = Math.Max(w.Top, Math.Min(w.Bottom - H, downTop + dy));
-                    Settings.LipY = w.Height > H ? (float)(top - w.Top) / (w.Height - H) : 0f;
-                    Place();
+                    int top = Math.Max(w.Top, Math.Min(w.Bottom - Height, downTop + dy));
+                    Settings.LipY = w.Height > Height ? (float)(top - w.Top) / (w.Height - Height) : 0f;
+                    Top = top;
                     if (app != null) app.LipMoved();
                 }
             }
@@ -547,99 +1102,73 @@ namespace Swappr
             if (e.Button == MouseButtons.Left && down)
             {
                 down = false;
-                if (dragging) { dragging = false; Settings.Save(); Place(); }
+                if (dragging) { dragging = false; Settings.Save(); }
                 else if (app != null) app.TogglePanel();
+                Kick();
             }
+            else if (e.Button == MouseButtons.Right && app != null) app.OpenSettings();
             base.OnMouseUp(e);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Open ? Art.Accent : (hover || dragging ? Color.FromArgb(62, 62, 76) : Color.FromArgb(40, 40, 50)));
-            using (Pen p = new Pen(Color.FromArgb(Open ? 160 : 90, 255, 255, 255), Math.Max(1f, s)))
-                g.DrawPath(p, Art.Round(new RectangleF(-W, 0.5f, W * 2 - 0.5f, H - 1f), W));
-            if (hover || Open || dragging)
-            {
-                float x = W / 2f - 0.5f;
-                using (Pen p = new Pen(Color.FromArgb(200, 255, 255, 255), Math.Max(1.5f, 2 * s)))
-                {
-                    p.StartCap = p.EndCap = LineCap.Round;
-                    g.DrawLine(p, x, H * 0.36f, x, H * 0.64f);
-                }
-            }
         }
     }
 
-    // The mini map: every screen with the windows on it, in the same layout as the real desk.
-    class MapPanel : Floating
+    // The glass panel: a map of every screen with its windows, and the Customize view.
+    class MapPanel : LayerWindow
     {
         class Mon { public Screen Screen; public RectangleF Map; }
-        class Item { public IntPtr H; public string Title; public RectangleF Map; public Mon Mon; public Bitmap Icon; }
+        class Item { public IntPtr H; public string Title; public RectangleF Map; public Mon Mon; public Bitmap Icon; public bool Covers; }
+        class Zone { public RectangleF R; public string Key; public Action Do; }
 
         readonly App app;
         readonly List<Mon> mons = new List<Mon>();
         readonly List<Item> items = new List<Item>(); // top-most first
-        float s, pad, hintH;
-        Font font, hintFont;
+        readonly List<Zone> zones = new List<Zone>();
+        public bool SettingsView;
+
+        float s, m, pad, headerH, footerH, k;
+        PointF origin;
+        Rectangle union;
+        RectangleF content;
+        Bitmap shadow, blurred, glass;
+        string glassKey, shadowKey;
 
         Item press, hoverItem, targetItem;
         Mon targetMon;
         Point pressPt, mousePt;
         bool dragging;
+        string hotKey, downKey;
 
         public bool Busy { get { return press != null; } }
+        public int Off { get { return (int)m; } }
 
-        public MapPanel(App app)
-        {
-            this.app = app;
-            BackColor = Art.Ink;
-        }
-
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                cp.ClassStyle |= 0x20000; // CS_DROPSHADOW
-                return cp;
-            }
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            int round = 2; // DWMWCP_ROUND (Windows 11)
-            try { Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
-        }
+        public MapPanel(App app) { this.app = app; }
 
         public void Reload()
         {
             Screen primary = Screen.PrimaryScreen;
-            float ns = Win.Scale(primary.Bounds);
-            if (font == null || Math.Abs(ns - s) > 0.01f)
-            {
-                s = ns;
-                font = new Font("Segoe UI", 12f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-                hintFont = new Font("Segoe UI", 11f * s, FontStyle.Regular, GraphicsUnit.Pixel);
-            }
-            pad = 14 * s;
-            hintH = 24 * s;
+            s = Win.Scale(primary.Bounds);
+            Fonts.Ensure(s);
+            m = (float)Math.Round(26 * s);
+            pad = (float)Math.Round(16 * s);
+            headerH = (float)Math.Round(54 * s);
+            footerH = (float)Math.Round(36 * s);
 
-            Rectangle u = Rectangle.Empty;
-            foreach (Screen sc in Screen.AllScreens) u = u.IsEmpty ? sc.Bounds : Rectangle.Union(u, sc.Bounds);
-            float maxW = 520 * s, maxH = 420 * s;
-            float k = Math.Min(maxW / u.Width, maxH / u.Height);
+            union = Rectangle.Empty;
+            foreach (Screen sc in Screen.AllScreens) union = union.IsEmpty ? sc.Bounds : Rectangle.Union(union, sc.Bounds);
+            k = Math.Min(500 * s / union.Width, 400 * s / union.Height);
+            float mapW = union.Width * k, mapH = union.Height * k;
+            float innerW = (float)Math.Ceiling(Math.Max(mapW, 470 * s));
+            float bodyH = SettingsView ? DrawSettings(null, 0, 0, innerW) : mapH;
+            content = new RectangleF(m, m, (float)Math.Ceiling(innerW + pad * 2), (float)Math.Ceiling(headerH + bodyH + footerH));
+            origin = new PointF(m + pad + (innerW - mapW) / 2, m + headerH);
 
             mons.Clear();
             foreach (Screen sc in Screen.AllScreens)
             {
-                Mon m = new Mon();
-                m.Screen = sc;
-                m.Map = MapRect(sc.Bounds, u, k);
-                m.Map.Inflate(-3 * s, -3 * s);
-                mons.Add(m);
+                Mon mo = new Mon();
+                mo.Screen = sc;
+                mo.Map = MapRect(sc.Bounds);
+                mo.Map.Inflate(-3 * s, -3 * s);
+                mons.Add(mo);
             }
 
             items.Clear();
@@ -649,19 +1178,31 @@ namespace Swappr
                 Item it = new Item();
                 it.H = h;
                 it.Title = Plain(Win.Title(h));
-                it.Map = MapRect(f, u, k);
-                it.Map.Inflate(-2.5f * s, -2.5f * s);
+                it.Map = MapRect(f);
+                it.Map.Inflate(-3f * s, -3f * s);
                 Screen sc = Screen.FromRectangle(f);
-                foreach (Mon m in mons) if (m.Screen.DeviceName == sc.DeviceName) it.Mon = m;
+                foreach (Mon mo in mons) if (mo.Screen.DeviceName == sc.DeviceName) it.Mon = mo;
                 if (it.Mon == null) continue;
-                it.Map.Intersect(it.Mon.Map);
+                RectangleF inner = it.Mon.Map;
+                inner.Inflate(-2 * s, -2 * s);
+                it.Map.Intersect(inner);
                 if (it.Map.Width < 4 || it.Map.Height < 4) continue;
                 it.Icon = Win.Icon(h);
                 items.Add(it);
             }
+            for (int i = 0; i < items.Count; i++)
+                for (int j = i + 1; j < items.Count && !items[i].Covers; j++)
+                    if (items[i].Map.IntersectsWith(items[j].Map)) items[i].Covers = true;
 
-            Size = new Size((int)Math.Ceiling(u.Width * k + pad * 2), (int)Math.Ceiling(u.Height * k + pad * 2 + hintH));
-            Invalidate();
+            Size sz = new Size((int)(content.Width + 2 * m), (int)(content.Height + 2 * m));
+            if (Size != sz) Size = sz;
+            string sk = sz + "/" + Look.Cur.Light;
+            if (shadow == null || shadowKey != sk)
+            {
+                if (shadow != null) shadow.Dispose();
+                shadow = Glass.Shadow(sz, content, 18 * s, 20 * s, Look.Cur.Light);
+                shadowKey = sk;
+            }
         }
 
         // Drop emoji (Segoe UI draws them as empty boxes).
@@ -673,10 +1214,42 @@ namespace Swappr
             return sb.ToString().Trim();
         }
 
-        RectangleF MapRect(Rectangle r, Rectangle u, float k)
+        RectangleF MapRect(Rectangle r)
         {
-            return new RectangleF(pad + (r.Left - u.Left) * k, pad + (r.Top - u.Top) * k, r.Width * k, r.Height * k);
+            return new RectangleF(origin.X + (r.Left - union.Left) * k, origin.Y + (r.Top - union.Top) * k, r.Width * k, r.Height * k);
         }
+
+        public Rectangle ContentAt(Point windowPos)
+        {
+            return new Rectangle(windowPos.X + (int)content.X, windowPos.Y + (int)content.Y, (int)content.Width, (int)content.Height);
+        }
+
+        // Read what is behind the glass. Skipped while visible if Windows can't leave us out of the capture.
+        public void CaptureBackdrop()
+        {
+            if (Visible && !ExcludedFromCapture) return;
+            using (Bitmap raw = Glass.Capture(ContentAt(Location))) SetBackdrop(raw);
+        }
+
+        public void SetBackdrop(Bitmap raw)
+        {
+            if (blurred != null) blurred.Dispose();
+            blurred = Glass.Blur(raw);
+            glassKey = null;
+        }
+
+        void EnsureGlass()
+        {
+            if (blurred == null) return;
+            Size sz = new Size((int)Math.Ceiling(content.Width), (int)Math.Ceiling(content.Height));
+            string key = sz + "/" + Look.Cur.Name;
+            if (glass != null && glassKey == key) return;
+            if (glass != null) glass.Dispose();
+            glass = Glass.Upscale(blurred, sz, Look.Cur.Sat);
+            glassKey = key;
+        }
+
+        // ---------- input ----------
 
         Item HitItem(PointF p, Item skip)
         {
@@ -687,17 +1260,35 @@ namespace Swappr
 
         Mon HitMon(PointF p)
         {
-            foreach (Mon m in mons) if (m.Map.Contains(p)) return m;
+            foreach (Mon mo in mons) if (mo.Map.Contains(p)) return mo;
             return null;
+        }
+
+        Zone ZoneAt(Point p)
+        {
+            for (int i = zones.Count - 1; i >= 0; i--) if (zones[i].R.Contains(p)) return zones[i];
+            return null;
+        }
+
+        void AddZone(RectangleF r, string key, Action a)
+        {
+            Zone z = new Zone();
+            z.R = r; z.Key = key; z.Do = a;
+            zones.Add(z);
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             if (e.Button == MouseButtons.Left)
             {
-                press = HitItem(e.Location, null);
-                pressPt = mousePt = e.Location;
-                dragging = false;
+                Zone z = ZoneAt(e.Location);
+                downKey = z != null ? z.Key : null;
+                if (z == null && !SettingsView)
+                {
+                    press = HitItem(e.Location, null);
+                    pressPt = mousePt = e.Location;
+                    dragging = false;
+                }
             }
             base.OnMouseDown(e);
         }
@@ -705,6 +1296,7 @@ namespace Swappr
         protected override void OnMouseMove(MouseEventArgs e)
         {
             mousePt = e.Location;
+            bool redraw = false;
             if (press != null)
             {
                 if (!dragging && (Math.Abs(e.X - pressPt.X) > 4 * s || Math.Abs(e.Y - pressPt.Y) > 4 * s)) dragging = true;
@@ -713,56 +1305,143 @@ namespace Swappr
                     targetItem = HitItem(e.Location, press);
                     targetMon = targetItem == null ? HitMon(e.Location) : null;
                     if (targetMon == press.Mon) targetMon = null;
+                    redraw = true;
                 }
             }
-            else hoverItem = HitItem(e.Location, null);
-            Invalidate();
+            else
+            {
+                Zone z = ZoneAt(e.Location);
+                string key = z != null ? z.Key : null;
+                if (key != hotKey) { hotKey = key; redraw = true; }
+                Item h = key == null && !SettingsView ? HitItem(e.Location, null) : null;
+                if (h != hoverItem) { hoverItem = h; redraw = true; }
+            }
+            if (redraw) Redraw();
             base.OnMouseMove(e);
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
-            hoverItem = null;
-            Invalidate();
+            if (press == null && (hotKey != null || hoverItem != null)) { hotKey = null; hoverItem = null; Redraw(); }
             base.OnMouseLeave(e);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left && press != null)
+            if (e.Button == MouseButtons.Left)
             {
-                Item p = press, t = targetItem;
-                Mon m = targetMon;
-                bool wasDrag = dragging;
-                press = targetItem = null;
-                targetMon = null;
-                dragging = false;
-                if (app != null)
+                if (press != null)
                 {
-                    if (!wasDrag) app.FocusWindow(p.H);
-                    else if (t != null) app.SwapWindows(p.H, t.H);
-                    else if (m != null) app.MoveToScreen(p.H, m.Screen);
+                    Item p = press, t = targetItem;
+                    Mon mo = targetMon;
+                    bool wasDrag = dragging;
+                    press = targetItem = null;
+                    targetMon = null;
+                    dragging = false;
+                    if (app != null)
+                    {
+                        if (!wasDrag) app.FocusWindow(p.H);
+                        else if (t != null) app.SwapWindows(p.H, t.H);
+                        else if (mo != null) app.MoveToScreen(p.H, mo.Screen);
+                    }
+                    Redraw();
                 }
-                Invalidate();
+                else
+                {
+                    Zone z = ZoneAt(e.Location);
+                    string key = downKey;
+                    downKey = null;
+                    if (z != null && z.Key == key && z.Do != null) z.Do();
+                }
             }
             base.OnMouseUp(e);
         }
 
-        protected override void OnPaint(PaintEventArgs e) { Draw(e.Graphics); }
-
-        public void Draw(Graphics g)
+        void SetView(bool settings)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.Clear(Art.Ink);
+            SettingsView = settings;
+            hotKey = null;
+            hoverItem = null;
+            if (app != null) app.RefreshPanel(); else { Reload(); Redraw(); }
+        }
 
-            foreach (Mon m in mons)
+        void Changed()
+        {
+            Settings.Save();
+            if (app != null) app.ApplySettings(); else { Reload(); Redraw(); }
+        }
+
+        // ---------- drawing ----------
+
+        protected override void Render(Graphics g, Size size)
+        {
+            zones.Clear();
+            Theme th = Look.Cur;
+            Color acc = Look.Acc;
+            EnsureGlass();
+            if (shadow != null) g.DrawImageUnscaled(shadow, 0, 0);
+            using (GraphicsPath p = Art.Round(content, 20 * s)) Glass.Fill(g, p, content, glass, th, acc);
+
+            DrawHeader(g, th, acc);
+            if (SettingsView) DrawSettings(g, content.X + pad, content.Y + headerH, content.Width - pad * 2);
+            else DrawMap(g, th, acc);
+
+            string hint;
+            if (SettingsView) hint = "Saved as you go  ·  right-click the lip to come back here";
+            else if (dragging) hint = targetItem != null ? "Drop to swap" : targetMon != null ? "Drop to move to this screen" : "Drop on a window or another screen";
+            else hint = "Drag onto a window to swap  ·  onto a screen to move  ·  click to focus";
+            Art.Text(g, hint, Fonts.Small, th.Sub, new RectangleF(content.X + pad, content.Bottom - footerH, content.Width - pad * 2, footerH - 6 * s), StringAlignment.Center);
+        }
+
+        void HeaderButton(Graphics g, RectangleF r, string key, Action a, Theme th)
+        {
+            if (key == hotKey) Art.Fill(g, r, 9 * s, th.TileHot);
+            AddZone(r, key, a);
+        }
+
+        void DrawHeader(Graphics g, Theme th, Color acc)
+        {
+            float cy = content.Y + (headerH - 8 * s) / 2 + 2 * s;
+            float bs = 32 * s;
+            if (SettingsView)
             {
-                bool hot = dragging && m == targetMon;
-                using (GraphicsPath path = Art.Round(m.Map, 7 * s))
+                RectangleF back = new RectangleF(content.X + pad - 6 * s, cy - bs / 2, bs, bs);
+                HeaderButton(g, back, "back", delegate { SetView(false); }, th);
+                Icons.Chevron(g, back, th.Text, s, true);
+                Art.Text(g, "Customize", Fonts.Title, th.Text, new RectangleF(back.Right + 4 * s, cy - 14 * s, 220 * s, 28 * s), StringAlignment.Near);
+            }
+            else
+            {
+                float d = 24 * s;
+                RectangleF mark = new RectangleF(content.X + pad, cy - d / 2, d, d);
+                using (GraphicsPath p = Art.Round(mark, 7.5f * s))
+                using (LinearGradientBrush b = new LinearGradientBrush(new RectangleF(mark.X - 1, mark.Y - 1, mark.Width + 2, mark.Height + 2), Look.Mix(acc, Color.White, 0.25f), acc, 90f))
+                    g.FillPath(b, p);
+                Art.Arrows(g, mark.X, mark.Y, d, Look.OnAccent(acc));
+                Art.Text(g, "Swappr", Fonts.Title, th.Text, new RectangleF(mark.Right + 10 * s, cy - 14 * s, 160 * s, 28 * s), StringAlignment.Near);
+
+                RectangleF gear = new RectangleF(content.Right - pad - bs + 6 * s, cy - bs / 2, bs, bs);
+                HeaderButton(g, gear, "gear", delegate { SetView(true); }, th);
+                Icons.Sliders(g, gear, th.Text, s);
+                RectangleF undo = new RectangleF(gear.X - bs - 4 * s, cy - bs / 2, bs, bs);
+                HeaderButton(g, undo, "undo", delegate { if (app != null) app.SwapBack(); }, th);
+                Icons.Undo(g, undo, th.Text, s);
+            }
+            using (Pen p = new Pen(th.Line, 1f))
+                g.DrawLine(p, content.X + pad, content.Y + headerH - 10 * s, content.Right - pad, content.Y + headerH - 10 * s);
+        }
+
+        void DrawMap(Graphics g, Theme th, Color acc)
+        {
+            foreach (Mon mo in mons)
+            {
+                bool hot = dragging && mo == targetMon;
+                Art.Fill(g, mo.Map, 10 * s, hot ? Color.FromArgb(60, acc) : (th.Light ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(22, 255, 255, 255)));
+                Art.Stroke(g, mo.Map, 10 * s, hot ? acc : th.Line, (hot ? 2f : 1f) * s);
+                if (mo.Screen.Primary)
                 {
-                    using (SolidBrush b = new SolidBrush(hot ? Color.FromArgb(70, Art.Accent) : Color.FromArgb(34, 34, 44))) g.FillPath(b, path);
-                    using (Pen p = new Pen(hot ? Art.Accent : (m.Screen.Primary ? Color.FromArgb(110, 110, 130) : Color.FromArgb(62, 62, 76)), (hot ? 2f : 1.2f) * s)) g.DrawPath(p, path);
+                    float d = 5 * s;
+                    using (SolidBrush b = new SolidBrush(acc)) g.FillEllipse(b, mo.Map.X + 8 * s, mo.Map.Y + 8 * s, d, d);
                 }
             }
 
@@ -772,15 +1451,14 @@ namespace Swappr
                 g.SetClip(it.Mon.Map);
                 if (dragging && it == press)
                 {
-                    using (GraphicsPath path = Art.Round(it.Map, 5 * s))
-                    using (Pen p = new Pen(Color.FromArgb(110, 255, 255, 255), 1.2f * s))
+                    using (GraphicsPath path = Art.Round(it.Map, 7 * s))
+                    using (Pen p = new Pen(th.Sub, 1.2f * s))
                     {
                         p.DashStyle = DashStyle.Dash;
-                        using (SolidBrush b = new SolidBrush(Color.FromArgb(28, 28, 36))) g.FillPath(b, path);
                         g.DrawPath(p, path);
                     }
                 }
-                else DrawItem(g, it, it.Map, dragging && it == targetItem, !dragging && it == hoverItem, false);
+                else DrawItem(g, it, it.Map, dragging && it == targetItem, !dragging && it == hoverItem, false, th, acc);
                 g.ResetClip();
             }
 
@@ -788,52 +1466,172 @@ namespace Swappr
             {
                 RectangleF r = press.Map;
                 r.Offset(mousePt.X - pressPt.X, mousePt.Y - pressPt.Y);
-                DrawItem(g, press, r, false, false, true);
-            }
-
-            string hint = dragging ? (targetItem != null ? "drop to swap" : targetMon != null ? "drop to move to this screen" : "drop on a window or another screen")
-                                   : "drag a window onto another to swap  ·  click to focus";
-            using (SolidBrush b = new SolidBrush(Color.FromArgb(150, 150, 165)))
-            using (StringFormat sf = new StringFormat())
-            {
-                sf.Alignment = StringAlignment.Center;
-                sf.LineAlignment = StringAlignment.Center;
-                g.DrawString(hint, hintFont, b, new RectangleF(0, Height - hintH - pad * 0.5f, Width, hintH), sf);
+                RectangleF sh = r;
+                sh.Offset(0, 4 * s);
+                Art.Fill(g, sh, 8 * s, Color.FromArgb(60, 0, 0, 0));
+                DrawItem(g, press, r, false, false, true, th, acc);
             }
         }
 
-        void DrawItem(Graphics g, Item it, RectangleF r, bool target, bool hover, bool ghost)
+        void DrawItem(Graphics g, Item it, RectangleF r, bool target, bool hover, bool ghost, Theme th, Color acc)
         {
-            using (GraphicsPath path = Art.Round(r, 5 * s))
-            {
-                Color fill = target ? Color.FromArgb(120, Art.Accent) : hover ? Color.FromArgb(70, 70, 88) : ghost ? Color.FromArgb(230, 66, 66, 84) : Color.FromArgb(52, 52, 66);
-                Color line = target || ghost ? Art.Accent : hover ? Color.FromArgb(200, 200, 215) : Color.FromArgb(105, 105, 125);
-                using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, path);
-                using (Pen p = new Pen(line, (target || ghost ? 2f : 1.1f) * s)) g.DrawPath(p, path);
-            }
+            float rad = 7 * s;
+            // A window lying over another one gets a solid base, so the one below doesn't show through.
+            if (!ghost && it.Covers)
+                Art.Fill(g, r, rad, th.Light ? Color.FromArgb(240, 244, 245, 250) : Look.Mix(Color.FromArgb(242, th.Tint), Color.FromArgb(242, 40, 40, 52), 0.5f));
+            Color fill = target ? Color.FromArgb(130, acc) : hover ? th.TileHot : ghost ? Look.Mix(th.Light ? Color.FromArgb(240, 255, 255, 255) : Color.FromArgb(240, 52, 52, 66), acc, 0.12f) : th.Tile;
+            Art.Fill(g, r, rad, fill);
+            Art.Stroke(g, r, rad, target || ghost ? acc : (hover ? th.Stroke : th.Line), (target || ghost ? 1.8f : 1f) * s);
 
             float icon = Math.Min(26 * s, Math.Min(r.Width, r.Height) * 0.5f);
-            bool showText = r.Height >= icon + 22 * s && r.Width >= 48 * s;
-            float blockH = icon + (showText ? 18 * s : 0);
+            bool showText = r.Height >= icon + 24 * s && r.Width >= 50 * s;
+            float blockH = icon + (showText ? 20 * s : 0);
             float iy = r.Y + (r.Height - blockH) / 2;
-            if (it.Icon != null && icon >= 8)
-            {
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.DrawImage(it.Icon, r.X + (r.Width - icon) / 2, iy, icon, icon);
-            }
+            if (it.Icon != null && icon >= 8) g.DrawImage(it.Icon, r.X + (r.Width - icon) / 2, iy, icon, icon);
             if (showText)
+                Art.Text(g, it.Title, Fonts.Small, target ? Look.OnAccent(acc) : th.Text, new RectangleF(r.X + 5 * s, iy + icon + 3 * s, r.Width - 10 * s, 17 * s), StringAlignment.Center);
+        }
+
+        float Label(Graphics g, string text, float x, float y, float w, Theme th)
+        {
+            if (g != null) Art.Text(g, text.ToUpperInvariant(), Fonts.Label, th.Sub, new RectangleF(x, y, w, 18 * s), StringAlignment.Near);
+            return y + 24 * s;
+        }
+
+        // Draws the Customize view (or only measures it when g is null). Returns its height.
+        float DrawSettings(Graphics g, float x, float y, float w)
+        {
+            Theme th = Look.Cur;
+            Color acc = Look.Acc;
+            float y0 = y;
+            y += 2 * s;
+
+            // Theme chips
+            y = Label(g, "Theme", x, y, w, th);
+            float cx = x, chipH = 32 * s, gap = 8 * s;
+            foreach (Theme t in Look.Themes)
             {
-                using (SolidBrush b = new SolidBrush(Color.FromArgb(225, 225, 235)))
-                using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                float tw = TextRenderer.MeasureText(t.Name, Fonts.Body).Width + 36 * s;
+                if (cx > x && cx + tw > x + w) { cx = x; y += chipH + gap; }
+                RectangleF r = new RectangleF(cx, y, tw, chipH);
+                if (g != null)
                 {
-                    sf.Alignment = StringAlignment.Center;
-                    sf.Trimming = StringTrimming.EllipsisCharacter;
-                    g.DrawString(it.Title, font, b, new RectangleF(r.X + 4 * s, iy + icon + 3 * s, r.Width - 8 * s, 16 * s), sf);
+                    string key = "theme:" + t.Name;
+                    bool sel = t.Name == th.Name;
+                    Art.Fill(g, r, chipH / 2, sel ? Color.FromArgb(th.Light ? 55 : 70, acc) : key == hotKey ? th.TileHot : th.Tile);
+                    Art.Stroke(g, r, chipH / 2, sel ? acc : th.Line, (sel ? 1.6f : 1f) * s);
+                    float d = 12 * s;
+                    RectangleF sw = new RectangleF(r.X + 12 * s, r.Y + (chipH - d) / 2, d, d);
+                    using (SolidBrush b = new SolidBrush(t.Swatch)) g.FillEllipse(b, sw);
+                    using (Pen p = new Pen(Color.FromArgb(110, 140, 140, 150), 1f)) g.DrawEllipse(p, sw);
+                    Art.Text(g, t.Name, Fonts.Body, th.Text, new RectangleF(sw.Right + 7 * s, r.Y, r.Width - 30 * s, chipH), StringAlignment.Near);
+                    Theme pick = t;
+                    AddZone(r, key, delegate { Settings.Theme = pick.Name; Changed(); });
                 }
+                cx += tw + gap;
+            }
+            y += chipH + 20 * s;
+
+            // Accent swatches
+            y = Label(g, "Accent", x, y, w, th);
+            float ad = 26 * s;
+            for (int i = 0; i < Look.Accents.Length; i++)
+            {
+                RectangleF r = new RectangleF(x + 4 * s + i * (ad + 14 * s), y + 4 * s, ad, ad);
+                if (g == null) continue;
+                string key = "accent:" + i;
+                bool sel = i == Settings.Accent;
+                if (sel || key == hotKey)
+                {
+                    RectangleF o = r;
+                    o.Inflate(4 * s, 4 * s);
+                    using (Pen p = new Pen(sel ? th.Text : th.Sub, (sel ? 2f : 1.2f) * s)) g.DrawEllipse(p, o);
+                }
+                using (SolidBrush b = new SolidBrush(Look.Accents[i])) g.FillEllipse(b, r);
+                using (Pen p = new Pen(th.Light ? Color.FromArgb(50, 0, 0, 0) : Color.FromArgb(40, 255, 255, 255), 1f)) g.DrawEllipse(p, r);
+                using (SolidBrush b = new SolidBrush(Color.FromArgb(70, 255, 255, 255))) g.FillEllipse(b, r.X + ad * 0.22f, r.Y + ad * 0.12f, ad * 0.42f, ad * 0.28f);
+                int pick = i;
+                RectangleF hit = r;
+                hit.Inflate(6 * s, 6 * s);
+                AddZone(hit, key, delegate { Settings.Accent = pick; Changed(); });
+            }
+            y += ad + 8 * s + 20 * s;
+
+            // Lip style tiles
+            y = Label(g, "Lip", x, y, w, th);
+            int n = LipArt.Styles.Length;
+            float tg = 8 * s, tW = (w - tg * (n - 1)) / n, tH = 92 * s;
+            for (int i = 0; i < n; i++)
+            {
+                if (g == null) break;
+                string style = LipArt.Styles[i];
+                string key = "lip:" + style;
+                bool sel = style == Settings.LipStyle, hot = key == hotKey;
+                RectangleF tile = new RectangleF(x + i * (tW + tg), y, tW, tH);
+                Art.Fill(g, tile, 12 * s, hot ? th.TileHot : th.Tile);
+                Art.Stroke(g, tile, 12 * s, sel ? acc : th.Line, (sel ? 1.6f : 1f) * s);
+                RectangleF scr = new RectangleF(tile.X + 7 * s, tile.Y + 7 * s, tile.Width - 14 * s, tH - 34 * s);
+                Art.Fill(g, scr, 7 * s, th.Light ? Color.FromArgb(30, 0, 0, 0) : Color.FromArgb(80, 0, 0, 0));
+                Region old = g.Clip;
+                g.SetClip(scr, CombineMode.Intersect);
+                LipArt.Draw(g, style, Settings.RightSide, Settings.RightSide ? scr.Right : scr.X, scr.Y + scr.Height / 2, s * 0.52f, 1f, false, th, acc);
+                g.Clip = old;
+                Art.Text(g, style, Fonts.Small, sel ? th.Text : th.Sub, new RectangleF(tile.X, scr.Bottom + 2 * s, tile.Width, tile.Bottom - scr.Bottom - 4 * s), StringAlignment.Center);
+                string pick = style;
+                AddZone(tile, key, delegate { Settings.LipStyle = pick; Changed(); });
+            }
+            y += tH + 20 * s;
+
+            // Size and side, side by side
+            float half = (w - 16 * s) / 2;
+            Label(g, "Size", x, y, half, th);
+            y = Label(g, "Side", x + half + 16 * s, y, half, th);
+            Segments(g, new RectangleF(x, y, half, 32 * s), new string[] { "Small", "Medium", "Large" }, Settings.LipSize, "size",
+                delegate (int v) { Settings.LipSize = v; Changed(); }, th, acc);
+            Segments(g, new RectangleF(x + half + 16 * s, y, half, 32 * s), new string[] { "Left", "Right" }, Settings.RightSide ? 1 : 0, "side",
+                delegate (int v) { Settings.RightSide = v == 1; Changed(); }, th, acc);
+            y += 32 * s + 18 * s;
+
+            // Start with Windows
+            RectangleF row = new RectangleF(x, y, w, 34 * s);
+            if (g != null)
+            {
+                bool on = App.IsAutostart();
+                if (hotKey == "autostart") Art.Fill(g, new RectangleF(row.X - 8 * s, row.Y, row.Width + 16 * s, row.Height), 10 * s, th.Tile);
+                Art.Text(g, "Start with Windows", Fonts.Body, th.Text, row, StringAlignment.Near);
+                RectangleF sw = new RectangleF(row.Right - 44 * s, row.Y + (row.Height - 24 * s) / 2, 44 * s, 24 * s);
+                Art.Fill(g, sw, sw.Height / 2, on ? acc : th.Tile);
+                Art.Stroke(g, sw, sw.Height / 2, on ? Color.FromArgb(60, 255, 255, 255) : th.Line, 1f);
+                float kd = 18 * s;
+                RectangleF knob = new RectangleF(on ? sw.Right - 3 * s - kd : sw.X + 3 * s, sw.Y + 3 * s, kd, kd);
+                using (SolidBrush b = new SolidBrush(on ? Look.OnAccent(acc) : (th.Light ? Color.White : Color.FromArgb(220, 220, 228)))) g.FillEllipse(b, knob);
+                AddZone(row, "autostart", delegate { App.SetAutostart(!App.IsAutostart()); Redraw(); });
+            }
+            y += row.Height + 6 * s;
+            return y - y0;
+        }
+
+        void Segments(Graphics g, RectangleF r, string[] labels, int sel, string key, Action<int> pick, Theme th, Color acc)
+        {
+            if (g == null) return;
+            Art.Fill(g, r, r.Height / 2, th.Tile);
+            Art.Stroke(g, r, r.Height / 2, th.Line, 1f);
+            float sw = r.Width / labels.Length;
+            for (int i = 0; i < labels.Length; i++)
+            {
+                RectangleF q = new RectangleF(r.X + i * sw, r.Y, sw, r.Height);
+                RectangleF qi = q;
+                qi.Inflate(-3 * s, -3 * s);
+                string k2 = key + ":" + i;
+                if (i == sel) Art.Fill(g, qi, qi.Height / 2, acc);
+                else if (k2 == hotKey) Art.Fill(g, qi, qi.Height / 2, th.TileHot);
+                Art.Text(g, labels[i], Fonts.Small, i == sel ? Look.OnAccent(acc) : th.Text, q, StringAlignment.Center);
+                int v = i;
+                AddZone(q, k2, delegate { pick(v); });
             }
         }
 
-        // For the self-test: is the window drawn at the centre of its own map tile (when not covered)?
+        // For the self-test: is each window drawn at the centre of its own map tile (when not covered)?
         public int CheckHits(out int checkedCount)
         {
             int bad = 0;
@@ -849,6 +1647,8 @@ namespace Swappr
             }
             return bad;
         }
+
+        public int ZoneCount { get { return zones.Count; } }
     }
 
     class HotkeyWindow : NativeWindow
@@ -902,10 +1702,12 @@ namespace Swappr
 
             MigrateAutostart();
             ContextMenuStrip menu = new ContextMenuStrip();
+            menu.Items.Add("Customize…", null, delegate { OpenSettings(); });
             menu.Items.Add("Swap back" + (hotkeyOk ? "   Ctrl+Alt+S" : ""), null, delegate { SwapBack(); });
             ToolStripMenuItem auto = new ToolStripMenuItem("Start with Windows");
             auto.Checked = IsAutostart();
             auto.Click += delegate { SetAutostart(!auto.Checked); auto.Checked = IsAutostart(); };
+            menu.Opening += delegate { auto.Checked = IsAutostart(); };
             menu.Items.Add(auto);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { Quit(); });
@@ -917,55 +1719,90 @@ namespace Swappr
             tray.Visible = true;
 
             lip = new Lip(this);
+            lip.Relayout();
             lip.ShowQuiet();
             panel = new MapPanel(this);
 
             watch.Interval = 40;
             watch.Tick += delegate { Watch(); };
             watch.Start();
-            SystemEvents.DisplaySettingsChanged += delegate { ui.BeginInvoke((MethodInvoker)delegate { lip.Place(); ClosePanel(); }); };
+            SystemEvents.DisplaySettingsChanged += delegate { ui.BeginInvoke((MethodInvoker)delegate { lip.Relayout(); ClosePanel(); }); };
 
             if (!quiet)
                 tray.ShowBalloonTip(4000, "Swappr is running",
-                    "Drag a window onto the round badge over another window, or click the lip on the left edge." +
+                    "Click the lip on the screen edge for the map, right-click it to customize." +
                     (hotkeyOk ? " Ctrl+Alt+S swaps back." : ""), ToolTipIcon.None);
         }
 
-        // ---------- the lip and the map ----------
+        // ---------- the lip and the panel ----------
 
         public void TogglePanel()
         {
-            if (panel.Visible) ClosePanel(); else OpenPanel();
+            if (panel.Visible) ClosePanel(); else OpenPanel(false);
         }
 
-        void OpenPanel()
+        public void OpenSettings()
         {
+            if (!panel.Visible) { OpenPanel(true); return; }
+            if (!panel.SettingsView) { panel.SettingsView = true; RefreshPanel(); }
+        }
+
+        void OpenPanel(bool settings)
+        {
+            panel.SettingsView = settings;
             panel.Reload();
             PlacePanel();
+            panel.CaptureBackdrop(); // still hidden here, so the capture is clean
+            panel.Redraw();
+            panel.FadeIn();
             panel.ShowQuiet();
-            lip.Open = true;
-            lip.Place();
+            lip.SetOpen(true);
             refreshIn = 25;
         }
 
         void ClosePanel()
         {
             if (panel.Visible) panel.Hide();
-            if (lip.Open) { lip.Open = false; lip.Place(); }
+            if (lip.Open) lip.SetOpen(false);
+        }
+
+        public void RefreshPanel()
+        {
+            if (!panel.Visible) return;
+            Rectangle before = panel.Bounds;
+            panel.Reload();
+            PlacePanel();
+            if (panel.Bounds != before) panel.CaptureBackdrop();
+            panel.Redraw();
+        }
+
+        public void ApplySettings()
+        {
+            lip.Relayout();
+            if (panel.Visible) RefreshPanel();
         }
 
         void PlacePanel()
         {
+            Screen p = Screen.PrimaryScreen;
+            Rectangle w = p.WorkingArea;
+            float s = Win.Scale(p.Bounds);
+            int off = panel.Off, cw = panel.Width - 2 * off, ch = panel.Height - 2 * off;
+            int gap = lip.Width + (int)(10 * s);
+            int x = Settings.RightSide ? p.Bounds.Right - gap - cw - off : p.Bounds.Left + gap - off;
             Rectangle l = lip.ScreenRect();
-            Rectangle w = Screen.PrimaryScreen.WorkingArea;
-            float s = Win.Scale(Screen.PrimaryScreen.Bounds);
-            int x = Screen.PrimaryScreen.Bounds.Left + (int)(20 * s);
-            int y = l.Top + l.Height / 2 - panel.Height / 2;
-            y = Math.Max(w.Top + (int)(8 * s), Math.Min(w.Bottom - panel.Height - (int)(8 * s), y));
-            panel.Location = new Point(x, y);
+            int cy = l.Top + l.Height / 2 - ch / 2;
+            cy = Math.Max(w.Top + (int)(10 * s), Math.Min(w.Bottom - ch - (int)(10 * s), cy));
+            panel.Location = new Point(x, cy - off);
         }
 
-        public void LipMoved() { if (panel.Visible) PlacePanel(); }
+        public void LipMoved()
+        {
+            if (!panel.Visible) return;
+            PlacePanel();
+            panel.CaptureBackdrop();
+            panel.Redraw();
+        }
 
         public void SwapWindows(IntPtr a, IntPtr b)
         {
@@ -991,7 +1828,7 @@ namespace Swappr
             refreshIn = 4;
         }
 
-        // Runs every 40 ms: closes the map on an outside click, refreshes it, hides the lip over full-screen apps.
+        // Runs every 40 ms: closes the panel on an outside click, refreshes it, hides the lip over full-screen apps.
         void Watch()
         {
             watchCount++;
@@ -1006,10 +1843,15 @@ namespace Swappr
                 mouseWasDown = downNow;
                 if (panel.Visible && !panel.Busy && --refreshIn <= 0)
                 {
-                    Size before = panel.Size;
-                    panel.Reload();
-                    if (panel.Size != before) PlacePanel();
                     refreshIn = 25;
+                    if (!panel.SettingsView)
+                    {
+                        Size before = panel.Size;
+                        panel.Reload();
+                        if (panel.Size != before) PlacePanel();
+                    }
+                    panel.CaptureBackdrop();
+                    panel.Redraw();
                 }
             }
             else mouseWasDown = false;
@@ -1018,7 +1860,7 @@ namespace Swappr
             {
                 bool full = FullScreenOnMain();
                 if (full && lip.Visible) { ClosePanel(); lip.Hide(); }
-                else if (!full) lip.ShowQuiet();
+                else if (!full && !lip.Visible) lip.ShowQuiet();
             }
         }
 
@@ -1088,6 +1930,7 @@ namespace Swappr
                 Native.RECT f = Win.Frame(t);
                 int size = (int)(84 * Win.MonitorDpi(f) / 96.0);
                 Badge b = new Badge(t, f, size);
+                b.Prepare();
                 b.ShowQuiet();
                 badges.Add(b);
             }
@@ -1117,7 +1960,7 @@ namespace Swappr
             Log.Write("after swap: A " + Log.Describe(a, Win.Capture(a)) + " | B " + Log.Describe(b, Win.Capture(b)));
         }
 
-        void SwapBack()
+        public void SwapBack()
         {
             if (lastA == IntPtr.Zero || !Native.IsWindow(lastA) || !Native.IsWindow(lastB)) return;
             Win.Swap(lastA, Win.Capture(lastA), lastB);
@@ -1131,15 +1974,15 @@ namespace Swappr
             badgesShown = false;
         }
 
-        // ---------- tray ----------
+        // ---------- autostart ----------
 
-        static bool IsAutostart()
+        public static bool IsAutostart()
         {
             using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey))
                 return k != null && k.GetValue(RunName) != null;
         }
 
-        static void SetAutostart(bool on)
+        public static void SetAutostart(bool on)
         {
             using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
             {
@@ -1200,14 +2043,19 @@ namespace Swappr
     }
 
     // Opens throwaway windows on the side monitors (never the primary), runs the real swap code on them
-    // and checks that frames and maximized state were exchanged. Also checks the lip and renders the map
-    // to map-preview.png. Writes selftest.log; exit code = number of failures.
+    // and checks that frames and maximized state were exchanged. Also checks the lip and the glass, and
+    // renders previews (preview-*.png). Writes selftest.log; exit code = number of failures.
     static class SelfTest
     {
         class TestForm : Form
         {
             public TestForm(string name) { Text = name; ShowInTaskbar = false; StartPosition = FormStartPosition.Manual; BackColor = Color.FromArgb(40, 40, 52); }
             protected override bool ShowWithoutActivation { get { return true; } }
+        }
+
+        class Probe : LayerWindow
+        {
+            protected override void Render(Graphics g, Size size) { g.Clear(Color.FromArgb(255, 255, 0, 255)); }
         }
 
         static StringBuilder log = new StringBuilder();
@@ -1290,6 +2138,7 @@ namespace Swappr
             IntPtr fg = Native.GetForegroundWindow();
             Native.RECT fr = Win.Frame(f.Handle);
             Badge b = new Badge(f.Handle, fr, (int)(84 * Win.MonitorDpi(fr) / 96.0));
+            b.Prepare();
             b.ShowQuiet();
             Settle();
             Native.RECT br;
@@ -1304,24 +2153,54 @@ namespace Swappr
             Settle();
         }
 
-        static void LipCase()
+        static void GlassCase(Screen sc)
         {
-            log.AppendLine("lip on the main screen");
-            IntPtr fg = Native.GetForegroundWindow();
-            Lip lip = new Lip(null);
-            lip.ShowQuiet();
+            log.AppendLine("glass capture on " + sc.DeviceName);
+            Probe w = new Probe();
+            Rectangle r = Box(sc.WorkingArea, 0.3f, 0.3f, 0.25f, 0.12f);
+            w.Bounds = r;
+            w.ShowQuiet();
             Settle();
-            Rectangle r = lip.ScreenRect();
-            Rectangle p = Screen.PrimaryScreen.Bounds, w = Screen.PrimaryScreen.WorkingArea;
-            Check(Native.GetForegroundWindow() == fg, "showing the lip does not steal focus");
-            Check(r.Left == p.Left && r.Width > 0 && r.Width < 20, "lip hugs the left edge " + r);
-            Check(r.Top >= w.Top && r.Bottom <= w.Bottom, "lip inside the main screen's work area");
-            Check((Native.GetWindowLong(lip.Handle, -20) & 0x8) != 0, "lip is topmost");
-            lip.Close(); lip.Dispose();
+            Rectangle got = w.ScreenRect();
+            int hits = 0, total = 0;
+            using (Bitmap b = Glass.Capture(r))
+                for (int y = 2; y < b.Height; y += 4)
+                    for (int x = 2; x < b.Width; x += 4)
+                    {
+                        Color c = b.GetPixel(x, y);
+                        total++;
+                        if (c.R > 235 && c.G < 25 && c.B > 235) hits++;
+                    }
+            Check(got == r, "layered window sits where it was placed " + got);
+            Check(hits * 20 < total, "the glass leaves its own pixels out of the backdrop (" + hits + "/" + total + " magenta, excluded=" + w.ExcludedFromCapture + ")");
+            w.Close(); w.Dispose();
             Settle();
         }
 
-        static void MapCase(string dir)
+        static void LipCase()
+        {
+            foreach (string style in LipArt.Styles)
+            {
+                Settings.LipStyle = style;
+                log.AppendLine("lip " + style + " on the main screen");
+                IntPtr fg = Native.GetForegroundWindow();
+                Lip lip = new Lip(null);
+                lip.Relayout();
+                lip.ShowQuiet();
+                Settle();
+                Rectangle r = lip.ScreenRect();
+                Rectangle p = Screen.PrimaryScreen.Bounds, w = Screen.PrimaryScreen.WorkingArea;
+                Check(Native.GetForegroundWindow() == fg, "showing the lip does not steal focus");
+                Check(r.Left == p.Left && r.Width > 0 && r.Width < 50, "lip hugs the left edge " + r);
+                Check(r.Top >= w.Top && r.Bottom <= w.Bottom, "lip inside the main screen's work area");
+                Check((Native.GetWindowLong(lip.Handle, -20) & 0x80008) == 0x80008, "lip is layered and topmost");
+                lip.Close(); lip.Dispose();
+                Settle();
+            }
+            Settings.LipStyle = "Island";
+        }
+
+        static void MapCase()
         {
             log.AppendLine("map panel");
             MapPanel map = new MapPanel(null);
@@ -1329,13 +2208,110 @@ namespace Swappr
             int n;
             int bad = map.CheckHits(out n);
             Check(n > 0 && bad == 0, "clicking a tile picks that window (" + n + " checked, " + bad + " wrong)");
-            using (Bitmap bmp = new Bitmap(map.Width, map.Height))
-            {
-                using (Graphics g = Graphics.FromImage(bmp)) map.Draw(g);
-                bmp.Save(Path.Combine(dir, "map-preview.png"), ImageFormat.Png);
-            }
-            log.AppendLine("  map size " + map.Size + ", preview in map-preview.png");
+            using (Bitmap b = map.RenderBitmap()) { }
+            Check(map.ZoneCount == 2, "map header has the swap-back and customize buttons (" + map.ZoneCount + ")");
+            map.SettingsView = true;
+            map.Reload();
+            using (Bitmap b = map.RenderBitmap()) { }
+            int expected = Look.Themes.Length + Look.Accents.Length + LipArt.Styles.Length + 3 + 2 + 1 + 1;
+            Check(map.ZoneCount == expected, "customize view has every option clickable (" + map.ZoneCount + "/" + expected + ")");
             map.Dispose();
+        }
+
+        // A colourful made-up desktop, so the previews show the glass without anyone's real screen.
+        static Bitmap Backdrop(int w, int h)
+        {
+            Bitmap b = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(0, 0, w, h), Color.FromArgb(24, 34, 86), Color.FromArgb(112, 34, 96), 30f))
+                    g.FillRectangle(lg, 0, 0, w, h);
+                Random rnd = new Random(3);
+                Color[] cs = { Color.FromArgb(240, 140, 60), Color.FromArgb(40, 190, 170), Color.FromArgb(90, 140, 255), Color.FromArgb(250, 210, 80) };
+                for (int i = 0; i < w * h / 60000; i++)
+                {
+                    int d = rnd.Next(120, 340);
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(210, cs[i % 4]))) g.FillEllipse(br, rnd.Next(-100, w), rnd.Next(-100, h), d, d);
+                }
+                for (int i = 0; i < w * h / 120000; i++)
+                {
+                    Rectangle r = new Rectangle(rnd.Next(-50, w), rnd.Next(-50, h), rnd.Next(220, 420), rnd.Next(140, 300));
+                    Art.Fill(g, r, 8, Color.FromArgb(235, 250, 250, 252));
+                    using (SolidBrush br = new SolidBrush(Color.FromArgb(150, 150, 160)))
+                        for (int l = 0; l < 6; l++) g.FillRectangle(br, r.X + 16, r.Y + 22 + l * 18, r.Width / 2 + rnd.Next(r.Width / 3), 7);
+                }
+            }
+            return b;
+        }
+
+        static void Sheet(string file, MapPanel map, bool settingsView, string[] themes, int cols)
+        {
+            map.SettingsView = settingsView;
+            map.Reload();
+            int pw = map.Width, ph = map.Height, rows = (themes.Length + cols - 1) / cols;
+            using (Bitmap sheet = Backdrop(pw * cols, ph * rows))
+            using (Bitmap clean = (Bitmap)sheet.Clone())
+            using (Graphics g = Graphics.FromImage(sheet))
+            {
+                for (int i = 0; i < themes.Length; i++)
+                {
+                    Settings.Theme = themes[i];
+                    Settings.Accent = i % Look.Accents.Length;
+                    map.Reload();
+                    Point at = new Point((i % cols) * pw, (i / cols) * ph);
+                    using (Bitmap crop = clean.Clone(map.ContentAt(at), PixelFormat.Format32bppArgb)) map.SetBackdrop(crop);
+                    using (Bitmap img = map.RenderBitmap()) g.DrawImage(img, at.X, at.Y, img.Width, img.Height);
+                }
+                sheet.Save(file, ImageFormat.Png);
+            }
+        }
+
+        static void LipSheet(string file)
+        {
+            string[] themes = { "Glass", "Frost", "Obsidian" };
+            float k = 1.6f;
+            int cw = 64, chh = 190, cols = LipArt.Styles.Length * 3;
+            using (Bitmap sheet = Backdrop(cw * cols, chh * themes.Length))
+            using (Graphics g = Graphics.FromImage(sheet))
+            using (Font f = new Font("Segoe UI", 10f, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                for (int ti = 0; ti < themes.Length; ti++)
+                {
+                    Settings.Theme = themes[ti];
+                    for (int si = 0; si < LipArt.Styles.Length; si++)
+                        for (int st = 0; st < 3; st++)
+                        {
+                            RectangleF cell = new RectangleF((si * 3 + st) * cw, ti * chh, cw, chh);
+                            Region old = g.Clip;
+                            g.SetClip(cell, CombineMode.Intersect);
+                            LipArt.Draw(g, LipArt.Styles[si], false, cell.X, cell.Y + chh / 2f, k, st == 0 ? 0f : 1f, st == 2, Look.Cur, Look.Accents[si]);
+                            g.Clip = old;
+                            string label = (st == 0 ? "idle " : st == 1 ? "hover " : "open ") + LipArt.Styles[si];
+                            Art.Text(g, label, f, Color.White, new RectangleF(cell.X + 2, cell.Bottom - 18, cell.Width - 2, 16), StringAlignment.Near);
+                            using (Pen p = new Pen(Color.FromArgb(120, 255, 255, 255))) g.DrawLine(p, cell.X, cell.Y, cell.X, cell.Bottom);
+                        }
+                }
+                sheet.Save(file, ImageFormat.Png);
+            }
+        }
+
+        static void Previews(string dir)
+        {
+            string theme = Settings.Theme;
+            int accent = Settings.Accent;
+            MapPanel map = new MapPanel(null);
+            string[] all = new string[Look.Themes.Length];
+            for (int i = 0; i < all.Length; i++) all[i] = Look.Themes[i].Name;
+            Sheet(Path.Combine(dir, "preview-map.png"), map, false, all, 3);
+            Sheet(Path.Combine(dir, "preview-customize.png"), map, true, new string[] { "Glass", "Frost", "Aurora" }, 3);
+            LipSheet(Path.Combine(dir, "preview-lips.png"));
+            map.Dispose();
+            Settings.Theme = theme;
+            Settings.Accent = accent;
+            log.AppendLine("previews written: preview-map.png, preview-customize.png, preview-lips.png");
         }
 
         public static int Run(string dir)
@@ -1352,12 +2328,14 @@ namespace Swappr
                 }
 
                 LipCase();
-                MapCase(dir);
+                MapCase();
+                Previews(dir);
 
                 if (side == null) { log.AppendLine("no non-primary monitor: window tests skipped"); fails++; }
                 else
                 {
                     Rectangle w = side.WorkingArea;
+                    GlassCase(side);
                     BadgeCase(side);
                     if (other != null) BadgeCase(other);
                     Case("case 1: same monitor, normal <-> maximized", Box(w, 0.05f, 0.05f, 0.9f, 0.4f), false, Box(w, 0.1f, 0.55f, 0.8f, 0.4f), true);
