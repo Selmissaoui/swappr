@@ -1,0 +1,9 @@
+# build output
+*.exe
+*.pdb
+# local runtime files (they hold window titles)
+*.log
+*.ini
+map-preview.png
+# tooling
+.claude/
