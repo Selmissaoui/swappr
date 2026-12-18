@@ -1,0 +1,35 @@
+name: macOS
+
+on:
+  push:
+    paths:
+      - "macos/**"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "macos/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: bash macos/build.sh
+
+      - name: Self-test
+        run: macos/build/Swappr.app/Contents/MacOS/Swappr --selftest macos/build
+
+      - name: Render screenshots
+        run: macos/build/Swappr.app/Contents/MacOS/Swappr --screenshots macos/build/shots
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Swappr-macOS
+          path: |
+            macos/build/Swappr.zip
+            macos/build/selftest.log
+            macos/build/shots

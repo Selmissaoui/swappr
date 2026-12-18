@@ -8,3 +8,4 @@ map-preview.png
 preview-*.png
 # tooling
 .claude/
+macos/build/
