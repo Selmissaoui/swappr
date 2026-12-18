@@ -4,7 +4,7 @@
 
 **Swap two windows between your screens in one move.**
 
-A tiny Windows tray tool for multi-monitor setups. Pull the browser from your side screen onto the big one, read, and put it back, without dragging windows around by hand.
+A tiny tray tool for multi-monitor setups, for Windows and macOS. Pull the browser from your side screen onto the big one, read, and put it back, without dragging windows around by hand.
 
 ![Swappr: the edge lip and the glass screen map](docs/hero.png)
 
@@ -20,6 +20,8 @@ You have a big main screen and a side screen split between two apps. Every now a
 
 Drag any window by its title bar. A round ⇄ badge appears in the middle of every other visible window. Drop on one and the two windows trade places.
 
+Don't want badges over your apps? Set **Swap badge** in Customize to Small, Medium or Large, or turn it Off and swap only from the screen map.
+
 ![Dragging a window onto the swap badge](docs/badge.png)
 
 ### 2. The edge lip and the screen map
@@ -34,7 +36,7 @@ A small handle sits on the edge of your main screen, a bit like a phone's dynami
 
 ### 3. Swap back
 
-Changed your mind? `Ctrl+Alt+S`, the ↺ button on the map, or a double-click on the tray icon puts the last pair back.
+Changed your mind? `Ctrl+Alt+S` (`⌃⌥S` on a Mac), the ↺ button on the map, or a double-click on the tray icon puts the last pair back.
 
 ## Make it yours
 
@@ -74,6 +76,8 @@ The lip hides itself while a full-screen game or video covers the main screen.
 
 ## Install
 
+### Windows
+
 No installer and nothing to download besides this repo. Swappr builds with the C# compiler that ships with every Windows 10 and 11 machine.
 
 1. Clone or download this repository.
@@ -81,18 +85,38 @@ No installer and nothing to download besides this repo. Swappr builds with the C
 3. Double-click `Swappr.exe`. It runs in the tray.
 4. Optional: turn on **Start with Windows** in Customize.
 
+### macOS
+
+A native Swift app for macOS 13 or later, Apple silicon and Intel. It lives in the menu bar.
+
+![Swappr on macOS](docs/mac/hero.png)
+
+1. Install Xcode or just its command line tools: `xcode-select --install`.
+2. Clone this repository and run `macos/build.sh`. It writes `macos/build/Swappr.app`.
+3. Move `Swappr.app` to Applications and open it.
+4. macOS asks for **Accessibility** access: Swappr needs it to see and move other apps' windows. Allow it in System Settings → Privacy & Security → Accessibility.
+
+Everything works as on Windows: the lip, the glass map (using the system's own blur), the drag badges, themes and lip styles. "Maximized" on a Mac means filling the screen without going full screen. Rebuilding the app means granting Accessibility again, since macOS ties the permission to the exact build.
+
 ## Good to know
 
-- **Local only.** Swappr makes no network connections. Its settings (`swappr.ini`) and a small log of swaps (`swappr.log`) sit next to the exe, and nowhere else.
+- **Local only.** Swappr makes no network connections. On Windows its settings (`swappr.ini`) and a small log of swaps (`swappr.log`) sit next to the exe; on a Mac the settings live in the app's own preferences.
 - **Mixed scaling works.** Screens with different DPI settings and portrait screens are handled.
-- **Apps running as administrator** can't be moved: Windows blocks that for normal programs.
+- **Apps running as administrator** can't be moved on Windows: it blocks that for normal programs.
+- **Full-screen apps** on a Mac live in their own Space, so the lip and map stay out of them.
 
 ## For developers
 
-Everything is in one file, `Swappr.cs` (C# 5, .NET Framework 4, WinForms plus Win32 calls).
+**Windows:** everything is in one file, `Swappr.cs` (C# 5, .NET Framework 4, WinForms plus Win32 calls).
 
 - `Swappr.exe --selftest` opens throwaway windows on your non-main screens, swaps them in every combination (normal, maximized, across screens with different scaling), checks the results, and writes `selftest.log` plus preview renders.
 - `Swappr.exe --screenshots` renders the images in `docs/` from a made-up desktop, so no real windows end up in them.
+
+**macOS:** Swift and AppKit in `macos/Sources`, built with plain `swiftc`, no Xcode project. Windows are moved through the Accessibility API.
+
+- `Swappr.app/Contents/MacOS/Swappr --selftest [dir]` checks drawing, layout, hit-testing and settings, and writes `selftest.log`.
+- `... --screenshots [dir]` renders the images in `docs/mac/`.
+- GitHub Actions builds, tests and renders on every push that touches `macos/`, and keeps `Swappr.zip` as a build artifact.
 
 ## License
 
