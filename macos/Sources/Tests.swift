@@ -161,10 +161,9 @@ enum SelfTest {
         click("back")
         check(back, "the back button returns to the map")
 
-        lines.append("live:")
-        lines.append(AX.trusted
-            ? "  INFO Accessibility access is on: try a real drag to check swaps"
-            : "  SKIP real window swaps (no Accessibility access here)")
+        lines.append("live windows:")
+        Settings.badgeSize = 3
+        if AX.trusted { live() } else { lines.append("  SKIP real window swaps (no Accessibility access here)") }
 
         lines.append(fails == 0 ? "ALL PASS" : "\(fails) FAILED")
         let text = lines.joined(separator: "\n") + "\n"
@@ -172,6 +171,147 @@ enum SelfTest {
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
         try? text.write(toFile: (dir as NSString).appendingPathComponent("selftest.log"), atomically: true, encoding: .utf8)
         return fails == 0 ? 0 : 1
+    }
+}
+
+// A plain window in its own process, for the live tests. Spec: "x,y,w,h,title", top-left coordinates.
+enum TestWindow {
+    static var window: NSWindow?
+
+    static func run(_ spec: String) -> Never {
+        let parts = spec.split(separator: ",", maxSplits: 4).map(String.init)
+        let n = parts.prefix(4).compactMap { Double($0) }
+        guard n.count == 4, parts.count == 5 else { exit(2) }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 300, height: 200),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        w.title = parts[4]
+        w.setFrame(Geo.toNS(CGRect(x: n[0], y: n[1], width: n[2], height: n[3])), display: true)
+        w.makeKeyAndOrderFront(nil)
+        window = w
+        app.activate(ignoringOtherApps: true)
+        app.run()
+        exit(0)
+    }
+}
+
+extension SelfTest {
+    static func pump(_ secs: Double) {
+        let end = Date().addingTimeInterval(secs)
+        while Date() < end {
+            if let e = NSApp.nextEvent(matching: .any, until: Date().addingTimeInterval(0.01), inMode: .default, dequeue: true) {
+                NSApp.sendEvent(e)
+            }
+        }
+    }
+
+    static func near(_ r: CGRect?, _ e: CGRect, _ tol: CGFloat = 3) -> Bool {
+        guard let r = r else { return false }
+        return abs(r.minX - e.minX) <= tol && abs(r.minY - e.minY) <= tol && abs(r.width - e.width) <= tol && abs(r.height - e.height) <= tol
+    }
+
+    static func show(_ r: CGRect?) -> String {
+        guard let r = r else { return "nil" }
+        return "(\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height)))"
+    }
+
+    static func post(_ type: CGEventType, _ p: CGPoint) {
+        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
+
+    static func spawn(_ r: CGRect, _ title: String) -> Process? {
+        guard let exe = Bundle.main.executablePath else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = ["--testwindow", "\(Int(r.minX)),\(Int(r.minY)),\(Int(r.width)),\(Int(r.height)),\(title)"]
+        do { try p.run() } catch { return nil }
+        return p
+    }
+
+    // Two real windows in helper processes, moved through the same code the app uses.
+    static func live() {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.finishLaunching()
+        guard let scr = NSScreen.screens.first else { check(false, "a screen is attached"); return }
+        let vis = Geo.toTop(scr.visibleFrame)
+        lines.append("  INFO main screen \(Int(scr.frame.width))x\(Int(scr.frame.height)), \(NSScreen.screens.count) screen(s)")
+        let aRect = CGRect(x: vis.minX + 30, y: vis.minY + 30, width: 400, height: 280)
+        let bRect = CGRect(x: vis.minX + 470, y: vis.minY + 60, width: 440, height: 340)
+        let pa = spawn(aRect, "Swappr test A"), pb = spawn(bRect, "Swappr test B")
+        defer { pa?.terminate(); pb?.terminate() }
+        check(pa != nil && pb != nil, "helper windows start")
+
+        var a: WinInfo?, b: WinInfo?
+        let until = Date().addingTimeInterval(12)
+        while Date() < until && (a == nil || b == nil) {
+            pump(0.3)
+            let ws = AX.windows()
+            a = ws.first { $0.title == "Swappr test A" }
+            b = ws.first { $0.title == "Swappr test B" }
+        }
+        check(a != nil && b != nil, "both test windows show up in the window list")
+        guard let wa = a, let wb = b else { return }
+        check(near(wa.frame, aRect) && near(wb.frame, bRect), "their frames read back right \(show(wa.frame)) \(show(wb.frame))")
+
+        let sw = Swapper()
+        sw.swap(wa.el, aRect, wb.el); pump(0.4)
+        check(near(AX.frame(wa.el), bRect) && near(AX.frame(wb.el), aRect),
+              "swap trades the two windows \(show(AX.frame(wa.el))) \(show(AX.frame(wb.el)))")
+        sw.swapBack(); pump(0.4)
+        check(near(AX.frame(wa.el), aRect) && near(AX.frame(wb.el), bRect), "Swap back puts them back")
+        sw.swapBack(); pump(0.4)
+        check(near(AX.frame(wa.el), bRect) && near(AX.frame(wb.el), aRect), "Swap back again swaps them once more")
+        sw.swapBack(); pump(0.4)
+
+        sw.move(wa.el, aRect, to: vis); pump(0.4)
+        check(near(AX.frame(wa.el), vis, 4), "moving to a screen fills it \(show(AX.frame(wa.el))) vs \(show(vis))")
+        sw.swapBack(); pump(0.4)
+        check(near(AX.frame(wa.el), aRect), "Swap back after a move restores the window")
+
+        // A real title-bar drag, with synthetic mouse events, onto the badge over window B.
+        let watcher = DragWatcher()
+        var got: (AXUIElement, CGRect, AXUIElement)?
+        watcher.onSwap = { got = ($0, $1, $2) }
+        watcher.start()
+        defer { watcher.stop() }
+        AX.raise(wa.el); pump(0.3)
+        let start = CGPoint(x: aRect.midX, y: aRect.minY + 12)
+        let end = CGPoint(x: bRect.midX, y: bRect.midY)
+        post(.mouseMoved, start); pump(0.15)
+        post(.leftMouseDown, start); pump(0.2)
+        for i in 1...30 {
+            let t = CGFloat(i) / 30
+            post(.leftMouseDragged, CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t))
+            pump(0.03)
+        }
+        pump(0.4)
+        post(.leftMouseDragged, CGPoint(x: end.x + 1, y: end.y + 1)); pump(0.1)
+        post(.leftMouseDragged, end); pump(0.2)
+        check(watcher.badgeCount >= 1, "dragging a window shows a badge over the other one (\(watcher.badgeCount))")
+        post(.leftMouseUp, end); pump(0.6)
+        check(got != nil && CFEqual(got!.2, wb.el), "dropping on the badge asks to swap with that window")
+        if let g = got {
+            sw.swap(g.0, g.1, g.2); pump(0.4)
+            check(near(AX.frame(wb.el), aRect) && near(AX.frame(wa.el), bRect),
+                  "after the drop the windows have traded places \(show(AX.frame(wa.el))) \(show(AX.frame(wb.el)))")
+        }
+
+        Settings.badgeSize = 0
+        got = nil
+        let s2 = CGPoint(x: bRect.midX, y: bRect.minY + 12), e2 = CGPoint(x: aRect.midX, y: aRect.midY)
+        post(.mouseMoved, s2); pump(0.1)
+        post(.leftMouseDown, s2); pump(0.2)
+        for i in 1...20 {
+            let t = CGFloat(i) / 20
+            post(.leftMouseDragged, CGPoint(x: s2.x + (e2.x - s2.x) * t, y: s2.y + (e2.y - s2.y) * t))
+            pump(0.03)
+        }
+        pump(0.3)
+        check(watcher.badgeCount == 0, "with the badge Off no badge appears")
+        post(.leftMouseUp, e2); pump(0.4)
+        check(got == nil, "and dropping swaps nothing")
+        Settings.badgeSize = 3
     }
 }
 

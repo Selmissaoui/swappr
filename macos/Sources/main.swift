@@ -8,6 +8,9 @@ func argAfter(_ flag: String) -> String? {
     return i + 1 < args.count && !args[i + 1].hasPrefix("--") ? args[i + 1] : FileManager.default.currentDirectoryPath
 }
 
+if let i = args.firstIndex(of: "--testwindow"), i + 1 < args.count {
+    TestWindow.run(args[i + 1])
+}
 if let dir = argAfter("--selftest") {
     exit(SelfTest.run(dir: dir))
 }

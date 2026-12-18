@@ -166,7 +166,7 @@ final class MapPainter {
         zone(r, id, act)
         if dry { return }
         if hotZone == id { Art.fill(r, 9, Look.cur.tileHot) }
-        Art.symbol(sym, r, Look.cur.text, 15, .medium)
+        Art.symbol(sym, r, Look.cur.text, 17, .medium)
     }
 
     private func header(_ b: CGRect, back: Bool) {

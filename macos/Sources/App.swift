@@ -115,6 +115,43 @@ final class DragWatcher {
         badges.forEach { $0.orderOut(nil) }
         badges.removeAll()
     }
+
+    var badgeCount: Int { badges.count }
+
+    func stop() {
+        monitors.forEach { NSEvent.removeMonitor($0) }
+        monitors.removeAll()
+        close()
+    }
+}
+
+// Swaps and moves windows, and remembers how to put the last change back.
+final class Swapper {
+    private var undo: [(AXUIElement, CGRect)] = []
+    var canUndo: Bool { !undo.isEmpty }
+
+    func swap(_ a: AXUIElement, _ af: CGRect, _ b: AXUIElement) {
+        guard let bf = AX.frame(b) else { return }
+        undo = [(a, af), (b, bf)]
+        AX.swap(a, af, b)
+    }
+
+    func move(_ a: AXUIElement, _ af: CGRect, to r: CGRect) {
+        undo = [(a, af)]
+        AX.setFrame(a, r)
+        AX.raise(a)
+    }
+
+    // Puts the last change back. Calling it again redoes it.
+    @discardableResult
+    func swapBack() -> Bool {
+        guard !undo.isEmpty else { return false }
+        let now = undo.compactMap { el, _ in AX.frame(el).map { (el, $0) } }
+        for (el, f) in undo { AX.setFrame(el, f) }
+        for (el, _) in undo.reversed() { AX.raise(el) }
+        undo = now
+        return true
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -125,7 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let hotkey = Hotkey()
     var timer: Timer?
     var clicks: Any?
-    var undo: [(AXUIElement, CGRect)] = []   // frames to put back on Swap back
+    let swapper = Swapper()
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Settings.load()
@@ -175,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         _ = add("Customize…", #selector(customizeAction))
         let back = add("Swap back", #selector(swapBackAction), "s")
         back.keyEquivalentModifierMask = [.control, .option]
-        back.isEnabled = !undo.isEmpty
+        back.isEnabled = swapper.canUndo
         menu.addItem(.separator())
         let login = add("Open at login", #selector(loginAction))
         login.state = Login.enabled ? .on : .off
@@ -286,9 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func mapMove(_ i: Int, _ m: Int) {
         guard let p = panel?.painter, i < p.items.count, m < p.mons.count, let a = p.items[i].el else { return }
-        undo = [(a, p.items[i].frame)]
-        AX.setFrame(a, p.mons[m].visible)
-        AX.raise(a)
+        swapper.move(a, p.items[i].frame, to: p.mons[m].visible)
         later { [weak self] in self?.refreshPanel() }
     }
 
@@ -301,18 +336,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: swapping
 
     func swap(_ a: AXUIElement, _ af: CGRect, _ b: AXUIElement) {
-        guard let bf = AX.frame(b) else { return }
-        undo = [(a, af), (b, bf)]
-        AX.swap(a, af, b)
+        swapper.swap(a, af, b)
     }
 
-    // Puts the last pair back. Pressing it again swaps them once more.
     func swapBack() {
-        guard !undo.isEmpty else { NSSound.beep(); return }
-        let now = undo.compactMap { el, _ in AX.frame(el).map { (el, $0) } }
-        for (el, f) in undo { AX.setFrame(el, f) }
-        for (el, _) in undo.reversed() { AX.raise(el) }
-        undo = now
+        if !swapper.swapBack() { NSSound.beep(); return }
         later { [weak self] in self?.refreshPanel() }
     }
 
