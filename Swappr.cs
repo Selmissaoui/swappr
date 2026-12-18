@@ -353,6 +353,9 @@ namespace Swappr
         public static string LipStyle = "Island";
         public static int LipSize = 1;      // 0 small, 1 medium, 2 large
         public static bool RightSide = false;
+        public static int BadgeSize = 3;    // 0 off (swap only from the map), 1 small, 2 medium, 3 large
+
+        public static int BadgePixels { get { return BadgeSize == 1 ? 46 : (BadgeSize == 2 ? 64 : 84); } }
 
         public static void Load()
         {
@@ -371,6 +374,7 @@ namespace Swappr
                     else if (k == "lip") LipStyle = v;
                     else if (k == "size" && int.TryParse(v, out i)) LipSize = Math.Max(0, Math.Min(2, i));
                     else if (k == "side") RightSide = v == "right";
+                    else if (k == "badge" && int.TryParse(v, out i)) BadgeSize = Math.Max(0, Math.Min(3, i));
                 }
             }
             catch { }
@@ -386,7 +390,8 @@ namespace Swappr
                     "accent=" + Accent + Environment.NewLine +
                     "lip=" + LipStyle + Environment.NewLine +
                     "size=" + LipSize + Environment.NewLine +
-                    "side=" + (RightSide ? "right" : "left") + Environment.NewLine);
+                    "side=" + (RightSide ? "right" : "left") + Environment.NewLine +
+                    "badge=" + BadgeSize + Environment.NewLine);
             }
             catch { }
         }
@@ -1694,6 +1699,12 @@ namespace Swappr
                 delegate (int v) { Settings.RightSide = v == 1; Changed(); }, th, acc);
             y += 32 * s + 18 * s;
 
+            // The round badge shown over windows while dragging one
+            y = Label(g, "Swap badge on windows while dragging", x, y, w, th);
+            Segments(g, new RectangleF(x, y, w, 32 * s), new string[] { "Off", "Small", "Medium", "Large" }, Settings.BadgeSize, "badge",
+                delegate (int v) { Settings.BadgeSize = v; Changed(); }, th, acc);
+            y += 32 * s + 18 * s;
+
             // Start with Windows
             RectangleF row = new RectangleF(x, y, w, 34 * s);
             if (g != null)
@@ -2000,7 +2011,7 @@ namespace Swappr
         void BeginDrag(IntPtr hwnd)
         {
             CloseBadges();
-            if (IsResizeGrab(hwnd)) { dragged = IntPtr.Zero; return; }
+            if (Settings.BadgeSize == 0 || IsResizeGrab(hwnd)) { dragged = IntPtr.Zero; return; }
             dragged = hwnd;
             dragSlot = Win.Capture(hwnd);
             badgesShown = false;
@@ -2030,7 +2041,7 @@ namespace Swappr
             foreach (IntPtr t in Win.Targets(dragged, Pid))
             {
                 Native.RECT f = Win.Frame(t);
-                int size = (int)(84 * Win.MonitorDpi(f) / 96.0);
+                int size = (int)(Settings.BadgePixels * Win.MonitorDpi(f) / 96.0);
                 Badge b = new Badge(t, f, size);
                 b.Prepare();
                 b.ShowQuiet();
@@ -2640,7 +2651,7 @@ namespace Swappr
             map.SettingsView = true;
             map.Reload();
             using (Bitmap b = map.RenderBitmap()) { }
-            int expected = Look.Themes.Length + Look.Accents.Length + LipArt.Styles.Length + 3 + 2 + 1 + 1;
+            int expected = Look.Themes.Length + Look.Accents.Length + LipArt.Styles.Length + 3 + 2 + 4 + 1 + 1;
             Check(map.ZoneCount == expected, "customize view has every option clickable (" + map.ZoneCount + "/" + expected + ")");
             map.Dispose();
         }
