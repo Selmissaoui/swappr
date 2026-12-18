@@ -114,7 +114,7 @@ Everything works as on Windows: the lip, the glass map (using the system's own b
 
 **macOS:** Swift and AppKit in `macos/Sources`, built with plain `swiftc`, no Xcode project. Windows are moved through the Accessibility API.
 
-- `Swappr.app/Contents/MacOS/Swappr --selftest [dir]` checks drawing, layout, hit-testing and settings, and writes `selftest.log`.
+- `Swappr.app/Contents/MacOS/Swappr --selftest [dir]` checks drawing, layout, hit-testing and settings. With Accessibility access it also opens two real windows, swaps, swaps back and moves them, and drags one onto the other's badge with simulated mouse events. It writes `selftest.log`.
 - `... --screenshots [dir]` renders the images in `docs/mac/`.
 - GitHub Actions builds, tests and renders on every push that touches `macos/`, and keeps `Swappr.zip` as a build artifact.
 
