@@ -629,7 +629,7 @@ namespace Swappr
             });
         }
 
-        static void BoxBlur(Bitmap b, int r, int passes)
+        public static void BoxBlur(Bitmap b, int r, int passes)
         {
             int w = b.Width, h = b.Height;
             BitmapData d = b.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
@@ -861,13 +861,21 @@ namespace Swappr
             Bounds = new Rectangle((f.L + f.R) / 2 - size / 2, (f.T + f.B) / 2 - size / 2, size, size);
         }
 
+        public Rectangle Inner { get { return new Rectangle(Left + m, Top + m, d, d); } }
+
         public void Prepare()
         {
-            using (Bitmap raw = Glass.Capture(new Rectangle(Left + m, Top + m, d, d)))
+            using (Bitmap raw = Glass.Capture(Inner)) PrepareFrom(raw);
+        }
+
+        public void PrepareFrom(Bitmap raw)
+        {
             using (Bitmap small = Glass.Blur(raw))
                 glass = Glass.Upscale(small, new Size(d, d), Look.Cur.Sat);
             shadow = Glass.Shadow(Size, new RectangleF(m, m, d, d), d / 2f, m * 0.8f, Look.Cur.Light);
         }
+
+        public bool Hot { set { hot = value; } }
 
         public bool Contains(Native.POINT pt)
         {
@@ -1114,8 +1122,8 @@ namespace Swappr
     // The glass panel: a map of every screen with its windows, and the Customize view.
     class MapPanel : LayerWindow
     {
-        class Mon { public Screen Screen; public RectangleF Map; }
-        class Item { public IntPtr H; public string Title; public RectangleF Map; public Mon Mon; public Bitmap Icon; public bool Covers; }
+        class Mon { public Screen Screen; public Rectangle Bounds; public bool Primary; public RectangleF Map; }
+        class Item { public IntPtr H; public string Title; public Rectangle Frame; public RectangleF Map; public Mon Mon; public Bitmap Icon; public bool Covers; }
         class Zone { public RectangleF R; public string Key; public Action Do; }
 
         readonly App app;
@@ -1142,18 +1150,114 @@ namespace Swappr
 
         public MapPanel(App app) { this.app = app; }
 
+        // Demo = made-up screens and windows (for the README screenshots); ForceScale = fixed UI scale.
+        public bool Demo;
+        public float ForceScale;
+
+        void LiveData(List<Mon> ms, List<Item> its)
+        {
+            foreach (Screen sc in Screen.AllScreens)
+            {
+                Mon mo = new Mon();
+                mo.Screen = sc; mo.Bounds = sc.Bounds; mo.Primary = sc.Primary;
+                ms.Add(mo);
+            }
+            foreach (IntPtr h in Win.All(app != null ? app.Pid : (uint)Process.GetCurrentProcess().Id))
+            {
+                Item it = new Item();
+                it.H = h;
+                it.Title = Plain(Win.Title(h));
+                it.Frame = Native.Rc(Win.Frame(h));
+                it.Icon = Win.Icon(h);
+                its.Add(it);
+            }
+        }
+
+        static readonly Dictionary<string, Bitmap> demoIcons = new Dictionary<string, Bitmap>();
+
+        public static Bitmap DemoIcon(string glyph, Color c)
+        {
+            string key = glyph + c.ToArgb();
+            Bitmap b;
+            if (demoIcons.TryGetValue(key, out b)) return b;
+            b = new Bitmap(64, 64, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            using (Font f = new Font("Segoe UI Semibold", 30f, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (GraphicsPath p = Art.Round(new RectangleF(2, 2, 60, 60), 15))
+                using (LinearGradientBrush br = new LinearGradientBrush(new Rectangle(0, 0, 64, 64), Look.Mix(c, Color.White, 0.25f), Look.Mix(c, Color.Black, 0.15f), 90f))
+                    g.FillPath(br, p);
+                Art.Text(g, glyph, f, Color.White, new RectangleF(0, 1, 64, 62), StringAlignment.Center);
+            }
+            demoIcons[key] = b;
+            return b;
+        }
+
+        public static readonly string[][] DemoApps =
+        {
+            new string[] { "Notes", "N", "247,166,30" },
+            new string[] { "Code — swappr", "C", "146,98,255" },
+            new string[] { "Chat", "A", "28,196,140" },
+            new string[] { "Music", "M", "246,70,110" },
+            new string[] { "Browser — Reading list", "B", "64,136,255" },
+        };
+
+        static void DemoData(List<Mon> ms, List<Item> its)
+        {
+            Rectangle[] screens = { new Rectangle(-1920, 180, 1920, 1080), new Rectangle(0, 0, 2560, 1440), new Rectangle(2560, -240, 1080, 1920) };
+            for (int i = 0; i < screens.Length; i++)
+            {
+                Mon mo = new Mon();
+                mo.Bounds = screens[i]; mo.Primary = i == 1;
+                ms.Add(mo);
+            }
+            Rectangle[] frames =
+            {
+                new Rectangle(-640, 180, 640, 1032), new Rectangle(-1920, 180, 1280, 1032),
+                new Rectangle(2560, -240, 1080, 940), new Rectangle(2560, 700, 1080, 932),
+                new Rectangle(0, 0, 2560, 1392),
+            };
+            for (int i = 0; i < DemoApps.Length; i++)
+            {
+                string[] c = DemoApps[i][2].Split(',');
+                Item it = new Item();
+                it.Title = DemoApps[i][0];
+                it.Frame = frames[i];
+                it.Icon = DemoIcon(DemoApps[i][1], Color.FromArgb(int.Parse(c[0]), int.Parse(c[1]), int.Parse(c[2])));
+                its.Add(it);
+            }
+        }
+
+        // For screenshots: show a window tile mid-drag on its way to another one.
+        public void DemoDrag(string from, string to, float along)
+        {
+            Item a = null, b = null;
+            foreach (Item it in items) { if (it.Title == from) a = it; if (it.Title == to) b = it; }
+            if (a == null || b == null) return;
+            press = a; targetItem = b; dragging = true;
+            pressPt = new Point((int)(a.Map.X + a.Map.Width / 2), (int)(a.Map.Y + a.Map.Height / 2));
+            float tx = b.Map.X + b.Map.Width / 2, ty = b.Map.Y + b.Map.Height / 2;
+            mousePt = new Point((int)(pressPt.X + (tx - pressPt.X) * along), (int)(pressPt.Y + (ty - pressPt.Y) * along));
+        }
+
         public void Reload()
         {
             Screen primary = Screen.PrimaryScreen;
-            s = Win.Scale(primary.Bounds);
+            s = ForceScale > 0 ? ForceScale : Win.Scale(primary.Bounds);
             Fonts.Ensure(s);
             m = (float)Math.Round(26 * s);
             pad = (float)Math.Round(16 * s);
             headerH = (float)Math.Round(54 * s);
             footerH = (float)Math.Round(36 * s);
 
+            List<Mon> ms = new List<Mon>();
+            List<Item> its = new List<Item>();
+            if (Demo) DemoData(ms, its); else LiveData(ms, its);
+
             union = Rectangle.Empty;
-            foreach (Screen sc in Screen.AllScreens) union = union.IsEmpty ? sc.Bounds : Rectangle.Union(union, sc.Bounds);
+            foreach (Mon mo in ms) union = union.IsEmpty ? mo.Bounds : Rectangle.Union(union, mo.Bounds);
             k = Math.Min(500 * s / union.Width, 400 * s / union.Height);
             float mapW = union.Width * k, mapH = union.Height * k;
             float innerW = (float)Math.Ceiling(Math.Max(mapW, 470 * s));
@@ -1162,32 +1266,30 @@ namespace Swappr
             origin = new PointF(m + pad + (innerW - mapW) / 2, m + headerH);
 
             mons.Clear();
-            foreach (Screen sc in Screen.AllScreens)
+            foreach (Mon mo in ms)
             {
-                Mon mo = new Mon();
-                mo.Screen = sc;
-                mo.Map = MapRect(sc.Bounds);
+                mo.Map = MapRect(mo.Bounds);
                 mo.Map.Inflate(-3 * s, -3 * s);
                 mons.Add(mo);
             }
 
             items.Clear();
-            foreach (IntPtr h in Win.All(app != null ? app.Pid : (uint)Process.GetCurrentProcess().Id))
+            foreach (Item it in its)
             {
-                Rectangle f = Native.Rc(Win.Frame(h));
-                Item it = new Item();
-                it.H = h;
-                it.Title = Plain(Win.Title(h));
-                it.Map = MapRect(f);
+                it.Map = MapRect(it.Frame);
                 it.Map.Inflate(-3f * s, -3f * s);
-                Screen sc = Screen.FromRectangle(f);
-                foreach (Mon mo in mons) if (mo.Screen.DeviceName == sc.DeviceName) it.Mon = mo;
+                long best = 0;
+                foreach (Mon mo in mons)
+                {
+                    Rectangle x = Rectangle.Intersect(mo.Bounds, it.Frame);
+                    long area = (long)x.Width * x.Height;
+                    if (area > best) { best = area; it.Mon = mo; }
+                }
                 if (it.Mon == null) continue;
                 RectangleF inner = it.Mon.Map;
                 inner.Inflate(-2 * s, -2 * s);
                 it.Map.Intersect(inner);
                 if (it.Map.Width < 4 || it.Map.Height < 4) continue;
-                it.Icon = Win.Icon(h);
                 items.Add(it);
             }
             for (int i = 0; i < items.Count; i++)
@@ -1342,7 +1444,7 @@ namespace Swappr
                     {
                         if (!wasDrag) app.FocusWindow(p.H);
                         else if (t != null) app.SwapWindows(p.H, t.H);
-                        else if (mo != null) app.MoveToScreen(p.H, mo.Screen);
+                        else if (mo != null && mo.Screen != null) app.MoveToScreen(p.H, mo.Screen);
                     }
                     Redraw();
                 }
@@ -1438,7 +1540,7 @@ namespace Swappr
                 bool hot = dragging && mo == targetMon;
                 Art.Fill(g, mo.Map, 10 * s, hot ? Color.FromArgb(60, acc) : (th.Light ? Color.FromArgb(70, 255, 255, 255) : Color.FromArgb(22, 255, 255, 255)));
                 Art.Stroke(g, mo.Map, 10 * s, hot ? acc : th.Line, (hot ? 2f : 1f) * s);
-                if (mo.Screen.Primary)
+                if (mo.Primary)
                 {
                     float d = 5 * s;
                     using (SolidBrush b = new SolidBrush(acc)) g.FillEllipse(b, mo.Map.X + 8 * s, mo.Map.Y + 8 * s, d, d);
@@ -2030,6 +2132,8 @@ namespace Swappr
 
             if (args.Length > 0 && args[0] == "--selftest")
                 return SelfTest.Run(Application.StartupPath);
+            if (args.Length > 0 && args[0] == "--screenshots")
+                return Shots.Run(args.Length > 1 ? args[1] : Path.Combine(Application.StartupPath, "docs"));
 
             bool created;
             using (Mutex m = new Mutex(true, @"Local\SwapprSingleton", out created))
@@ -2037,6 +2141,329 @@ namespace Swappr
                 if (!created) return 0;
                 bool quiet = args.Length > 0 && args[0] == "--autostart";
                 Application.Run(new App(quiet));
+            }
+            return 0;
+        }
+    }
+
+    // Renders the README screenshots (docs/*.png) from made-up screens and windows: nobody's real desktop.
+    static class Shots
+    {
+        static readonly Color[] Blobs =
+        {
+            Color.FromArgb(255, 122, 89), Color.FromArgb(64, 136, 255), Color.FromArgb(146, 98, 255),
+            Color.FromArgb(28, 196, 140), Color.FromArgb(247, 166, 30), Color.FromArgb(246, 70, 110),
+        };
+
+        static Bitmap Wallpaper(int w, int h, int seed)
+        {
+            using (Bitmap raw = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(raw))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(0, 0, w, h), Color.FromArgb(16, 20, 50), Color.FromArgb(56, 18, 68), 35f))
+                        g.FillRectangle(lg, 0, 0, w, h);
+                    Random rnd = new Random(seed);
+                    for (int i = 0; i < 9; i++)
+                    {
+                        int d = rnd.Next(h / 3, h);
+                        using (SolidBrush b = new SolidBrush(Color.FromArgb(225, Blobs[rnd.Next(Blobs.Length)])))
+                            g.FillEllipse(b, rnd.Next(-d / 2, w - d / 2), rnd.Next(-d / 2, h - d / 2), d, d);
+                    }
+                }
+                int sw = Math.Max(4, w / 24), sh = Math.Max(4, h / 24);
+                using (Bitmap small = new Bitmap(sw, sh, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(small))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                        g.DrawImage(raw, 0, 0, sw, sh);
+                    }
+                    Glass.BoxBlur(small, 3, 3);
+                    return Glass.Upscale(small, new Size(w, h), 1.15f);
+                }
+            }
+        }
+
+        static Bitmap App(int i)
+        {
+            string[] c = MapPanel.DemoApps[i][2].Split(',');
+            return MapPanel.DemoIcon(MapPanel.DemoApps[i][1], Color.FromArgb(int.Parse(c[0]), int.Parse(c[1]), int.Parse(c[2])));
+        }
+
+        static Color AppColor(int i)
+        {
+            string[] c = MapPanel.DemoApps[i][2].Split(',');
+            return Color.FromArgb(int.Parse(c[0]), int.Parse(c[1]), int.Parse(c[2]));
+        }
+
+        // A made-up app window: title bar, icon, and a page of placeholder content.
+        static void FakeWindow(Graphics g, Rectangle r, int app, bool dark)
+        {
+            for (int i = 14; i >= 1; i--)
+            {
+                RectangleF q = r;
+                q.Inflate(i, i);
+                q.Offset(0, 5);
+                Art.Fill(g, q, 10 + i, Color.FromArgb(6, 0, 0, 0));
+            }
+            Color body = dark ? Color.FromArgb(30, 31, 38) : Color.FromArgb(250, 250, 252);
+            Color bar = dark ? Color.FromArgb(42, 43, 52) : Color.FromArgb(236, 237, 242);
+            Color ink = dark ? Color.FromArgb(225, 225, 232) : Color.FromArgb(40, 40, 48);
+            Color line = dark ? Color.FromArgb(64, 66, 78) : Color.FromArgb(214, 216, 224);
+            Art.Fill(g, r, 10, body);
+            Region old = g.Clip;
+            g.SetClip(new Rectangle(r.X, r.Y, r.Width, 40), CombineMode.Intersect);
+            Art.Fill(g, r, 10, bar);
+            g.Clip = old;
+            g.DrawImage(App(app), r.X + 14, r.Y + 10, 20, 20);
+            using (Font f = new Font("Segoe UI", 13f, FontStyle.Regular, GraphicsUnit.Pixel))
+                Art.Text(g, MapPanel.DemoApps[app][0], f, ink, new RectangleF(r.X + 42, r.Y, r.Width - 160, 40), StringAlignment.Near);
+            using (Pen p = new Pen(Look.Mix(ink, body, 0.35f), 1.4f))
+            {
+                float y = r.Y + 20, x = r.Right - 26;
+                g.DrawLine(p, x - 5, y - 5, x + 5, y + 5); g.DrawLine(p, x + 5, y - 5, x - 5, y + 5);
+                g.DrawRectangle(p, x - 50, y - 5, 10, 10);
+                g.DrawLine(p, x - 96, y, x - 86, y);
+            }
+            Rectangle c = new Rectangle(r.X + 24, r.Y + 64, r.Width - 48, r.Height - 88);
+            int banner = Math.Min(c.Height / 3, 180);
+            using (LinearGradientBrush lg = new LinearGradientBrush(new Rectangle(c.X, c.Y, c.Width, banner + 1), Look.Mix(AppColor(app), Color.White, 0.2f), Look.Mix(AppColor(app), Color.Black, 0.25f), 20f))
+            using (GraphicsPath p = Art.Round(new RectangleF(c.X, c.Y, c.Width, banner), 8))
+                g.FillPath(lg, p);
+            Random rnd = new Random(app * 31 + r.Width);
+            for (int y = c.Y + banner + 24; y + 10 < c.Bottom; y += 22)
+                Art.Fill(g, new RectangleF(c.X, y, c.Width * (0.45f + (float)rnd.NextDouble() * 0.5f), 9), 4.5f, line);
+        }
+
+        static void Desk(Graphics g, int w, int h, int seed)
+        {
+            Random rnd = new Random(seed);
+            for (int i = 0; i < Math.Max(3, w * h / 260000); i++)
+            {
+                int ww = rnd.Next(380, 620), hh = rnd.Next(280, 440);
+                FakeWindow(g, new Rectangle(rnd.Next(-120, w - ww + 120), rnd.Next(-80, h - hh + 80), ww, hh), rnd.Next(MapPanel.DemoApps.Length), rnd.Next(2) == 0);
+            }
+        }
+
+        static MapPanel Panel(float scale, bool settings)
+        {
+            MapPanel p = new MapPanel(null);
+            p.Demo = true;
+            p.ForceScale = scale;
+            p.SettingsView = settings;
+            p.Reload();
+            return p;
+        }
+
+        static void Put(Graphics g, Bitmap clean, MapPanel p, Point at)
+        {
+            p.Reload();
+            Rectangle cr = Rectangle.Intersect(p.ContentAt(at), new Rectangle(0, 0, clean.Width, clean.Height));
+            using (Bitmap crop = clean.Clone(cr, PixelFormat.Format32bppArgb)) p.SetBackdrop(crop);
+            using (Bitmap img = p.RenderBitmap()) g.DrawImage(img, at.X, at.Y, img.Width, img.Height);
+        }
+
+        static Graphics G(Bitmap b)
+        {
+            Graphics g = Graphics.FromImage(b);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            return g;
+        }
+
+        static void Hero(string file)
+        {
+            const float S = 1.5f;
+            Settings.Theme = "Glass"; Settings.Accent = 0; Settings.LipStyle = "Island";
+            int W = 1600, H = 900;
+            using (Bitmap img = Wallpaper(W, H, 5))
+            using (Graphics g = G(img))
+            {
+                FakeWindow(g, new Rectangle(880, 70, 640, 760), 4, false);
+                FakeWindow(g, new Rectangle(500, 560, 520, 300), 1, true);
+                FakeWindow(g, new Rectangle(250, 40, 420, 300), 2, false);
+                using (Bitmap clean = (Bitmap)img.Clone())
+                {
+                    MapPanel p = Panel(S, false);
+                    float lipW = LipArt.MaxSize("Island", S).Width;
+                    Put(g, clean, p, new Point((int)(lipW + 14 * S) - p.Off, H / 2 - p.Height / 2));
+                    LipArt.Draw(g, "Island", false, 0, H / 2f, S, 1f, true, Look.Cur, Look.Acc);
+                    p.Dispose();
+                }
+                img.Save(file, ImageFormat.Png);
+            }
+        }
+
+        static void Themes(string file)
+        {
+            const float S = 1f;
+            int[] accents = { 0, 1, 2, 3, 5 };
+            MapPanel p = Panel(S, false);
+            int cols = 3, label = 40, gap = 10, pw = p.Width, ph = p.Height + label;
+            int rows = (Look.Themes.Length + cols - 1) / cols;
+            int W = cols * pw + (cols + 1) * gap, H = rows * ph + 2 * gap;
+            using (Bitmap img = Wallpaper(W, H, 11))
+            using (Graphics g = G(img))
+            using (Font f = new Font("Segoe UI Semibold", 16f, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                Desk(g, W, H, 4);
+                using (Bitmap clean = (Bitmap)img.Clone())
+                    for (int i = 0; i < Look.Themes.Length; i++)
+                    {
+                        Settings.Theme = Look.Themes[i].Name;
+                        Settings.Accent = accents[i];
+                        int row = i / cols, inRow = Math.Min(cols, Look.Themes.Length - row * cols);
+                        int x0 = (W - inRow * pw - (inRow - 1) * gap) / 2;
+                        Point at = new Point(x0 + (i % cols) * (pw + gap), gap + row * ph);
+                        Put(g, clean, p, at);
+                        string name = Look.Themes[i].Name + "  ·  " + Look.AccentNames[accents[i]];
+                        RectangleF lr = new RectangleF(at.X, at.Y + p.Height - 18, pw, 34);
+                        float tw = g.MeasureString(name, f).Width + 28;
+                        Art.Fill(g, new RectangleF(lr.X + (pw - tw) / 2, lr.Y + 2, tw, 30), 15, Color.FromArgb(150, 10, 10, 16));
+                        Art.Text(g, name, f, Color.White, lr, StringAlignment.Center);
+                    }
+                img.Save(file, ImageFormat.Png);
+            }
+            p.Dispose();
+        }
+
+        static void Customize(string file)
+        {
+            const float S = 1.25f;
+            string[] themes = { "Glass", "Frost" };
+            int[] accents = { 0, 1 };
+            MapPanel p = Panel(S, true);
+            int gap = 10, W = 2 * p.Width + 3 * gap, H = p.Height + 2 * gap;
+            using (Bitmap img = Wallpaper(W, H, 21))
+            using (Graphics g = G(img))
+            {
+                Desk(g, W, H, 9);
+                using (Bitmap clean = (Bitmap)img.Clone())
+                    for (int i = 0; i < 2; i++)
+                    {
+                        Settings.Theme = themes[i];
+                        Settings.Accent = accents[i];
+                        Settings.LipStyle = i == 0 ? "Island" : "Tab";
+                        Put(g, clean, p, new Point(gap + i * (p.Width + gap), gap));
+                    }
+                img.Save(file, ImageFormat.Png);
+            }
+            p.Dispose();
+        }
+
+        static void Lips(string file)
+        {
+            const float K = 2f;
+            Settings.Theme = "Glass";
+            string[] states = { "idle", "hover", "open" };
+            int cw = 104, ch = 300, groupGap = 26, top = 46, n = LipArt.Styles.Length;
+            int W = n * (3 * cw) + (n + 1) * groupGap, H = top + ch + 56;
+            using (Bitmap img = Wallpaper(W, H, 33))
+            using (Graphics g = G(img))
+            using (Font head = new Font("Segoe UI Semibold", 17f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Font small = new Font("Segoe UI", 13f, FontStyle.Regular, GraphicsUnit.Pixel))
+            {
+                for (int si = 0; si < n; si++)
+                {
+                    float gx = groupGap + si * (3 * cw + groupGap);
+                    Art.Text(g, LipArt.Styles[si], head, Color.White, new RectangleF(gx, 8, 3 * cw, top - 12), StringAlignment.Center);
+                    for (int st = 0; st < 3; st++)
+                    {
+                        RectangleF scr = new RectangleF(gx + st * cw + 4, top, cw - 8, ch);
+                        Art.Fill(g, scr, 12, Color.FromArgb(90, 0, 0, 0));
+                        Art.Stroke(g, scr, 12, Color.FromArgb(50, 255, 255, 255), 1f);
+                        Region old = g.Clip;
+                        g.SetClip(scr, CombineMode.Intersect);
+                        LipArt.Draw(g, LipArt.Styles[si], false, scr.X, scr.Y + ch / 2f, K, st == 0 ? 0f : 1f, st == 2, Look.Cur, Look.Accents[si]);
+                        g.Clip = old;
+                        Art.Text(g, states[st], small, Color.FromArgb(210, 255, 255, 255), new RectangleF(scr.X, scr.Bottom + 8, scr.Width, 22), StringAlignment.Center);
+                    }
+                }
+                img.Save(file, ImageFormat.Png);
+            }
+        }
+
+        static void Drag(string file)
+        {
+            const float S = 1.5f;
+            Settings.Theme = "Aurora"; Settings.Accent = 2;
+            MapPanel p = Panel(S, false);
+            int gap = 10, W = p.Width + 2 * gap, H = p.Height + 2 * gap;
+            using (Bitmap img = Wallpaper(W, H, 47))
+            using (Graphics g = G(img))
+            {
+                Desk(g, W, H, 2);
+                using (Bitmap clean = (Bitmap)img.Clone())
+                {
+                    Point at = new Point(gap, gap);
+                    p.Reload();
+                    Rectangle cr = p.ContentAt(at);
+                    using (Bitmap crop = clean.Clone(cr, PixelFormat.Format32bppArgb)) p.SetBackdrop(crop);
+                    p.DemoDrag("Chat", "Browser — Reading list", 0.78f);
+                    using (Bitmap pi = p.RenderBitmap()) g.DrawImage(pi, at.X, at.Y, pi.Width, pi.Height);
+                }
+                img.Save(file, ImageFormat.Png);
+            }
+            p.Dispose();
+        }
+
+        static void Cursor(Graphics g, float x, float y, float k)
+        {
+            PointF[] pts = { new PointF(0, 0), new PointF(0, 23), new PointF(6, 17.5f), new PointF(10, 27), new PointF(14, 25.5f), new PointF(10, 16.5f), new PointF(17.5f, 16.5f) };
+            for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(x + pts[i].X * k, y + pts[i].Y * k);
+            using (SolidBrush b = new SolidBrush(Color.White)) g.FillPolygon(b, pts);
+            using (Pen p = new Pen(Color.Black, 1.4f)) g.DrawPolygon(p, pts);
+        }
+
+        static void Badge(string file)
+        {
+            const float S = 1.5f;
+            Settings.Theme = "Glass"; Settings.Accent = 0;
+            int W = 1400, H = 760;
+            using (Bitmap img = Wallpaper(W, H, 8))
+            using (Graphics g = G(img))
+            {
+                Rectangle target = new Rectangle(140, 70, 820, 620);
+                FakeWindow(g, target, 4, false);
+                FakeWindow(g, new Rectangle(1010, 120, 340, 520), 3, true);
+                using (Bitmap clean = (Bitmap)img.Clone())
+                {
+                    Point cur = new Point(target.X + target.Width / 2, target.Y + target.Height / 2);
+                    FakeWindow(g, new Rectangle(cur.X - 150, cur.Y - 20, 500, 380), 2, true);
+                    Badge b = new Badge(IntPtr.Zero, Native.R(target), (int)(84 * S));
+                    using (Bitmap crop = clean.Clone(Rectangle.Intersect(b.Inner, new Rectangle(0, 0, W, H)), PixelFormat.Format32bppArgb)) b.PrepareFrom(crop);
+                    b.Hot = true;
+                    using (Bitmap bi = b.RenderBitmap()) g.DrawImage(bi, b.Left, b.Top, bi.Width, bi.Height);
+                    b.Dispose();
+                    Cursor(g, cur.X + 6, cur.Y + 4, 1.3f);
+                }
+                img.Save(file, ImageFormat.Png);
+            }
+        }
+
+        public static int Run(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            string theme = Settings.Theme, lip = Settings.LipStyle;
+            int accent = Settings.Accent, size = Settings.LipSize;
+            bool right = Settings.RightSide;
+            Settings.RightSide = false;
+            Settings.LipSize = 1;
+            try
+            {
+                Hero(Path.Combine(dir, "hero.png"));
+                Themes(Path.Combine(dir, "themes.png"));
+                Customize(Path.Combine(dir, "customize.png"));
+                Lips(Path.Combine(dir, "lips.png"));
+                Drag(Path.Combine(dir, "map-drag.png"));
+                Badge(Path.Combine(dir, "badge.png"));
+            }
+            finally
+            {
+                Settings.Theme = theme; Settings.LipStyle = lip; Settings.Accent = accent; Settings.LipSize = size; Settings.RightSide = right;
             }
             return 0;
         }
