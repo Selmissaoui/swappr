@@ -14,7 +14,7 @@ A tiny tray tool for multi-monitor setups, for Windows and macOS. Pull the brows
 
 You have a big main screen and a side screen split between two apps. Every now and then you want one of those side apps big for a minute, then back where it was. Dragging, snapping and resizing by hand every time gets old fast. Swappr does it in one drop: the two windows trade places, sizes, screens and maximized state.
 
-## Three ways to swap
+## Four ways to swap
 
 ### 1. Drop on a badge
 
@@ -34,13 +34,19 @@ A small handle sits on the edge of your main screen, a bit like a phone's dynami
 
 ![Dragging Chat onto the browser in the map](docs/map-drag.png)
 
-### 3. Swap back
+### 3. One shortcut for your last two windows
+
+`Ctrl+Alt+X` (`⌃⌥X` on a Mac) swaps the window you're in with the one you used just before it. Reading in the small window on your side screen? Press it and that window takes the big spot while the big one moves over. Press it again to put them back. No dragging, no aiming.
+
+### 4. Swap back
 
 Changed your mind? `Ctrl+Alt+S` (`⌃⌥S` on a Mac), the ↺ button on the map, or a double-click on the tray icon puts the last pair back.
 
+Both shortcuts can be changed in Customize: click one and press the keys you want. Esc cancels, Backspace (Delete on a Mac) turns it off. If another app already uses a combination, Swappr marks it "in use".
+
 ## Make it yours
 
-Right-click the lip, use the sliders button on the map, or pick **Customize…** in the tray menu. Changes apply and save straight away.
+Right-click the lip, use the sliders button on the map, or pick **Customize…** in the tray menu. Theme, accent, lip, badge size and shortcuts all live here. Changes apply and save straight away.
 
 ![The Customize view in the Glass and Frost themes](docs/customize.png)
 
@@ -114,7 +120,7 @@ Everything works as on Windows: the lip, the glass map (using the system's own b
 
 **macOS:** Swift and AppKit in `macos/Sources`, built with plain `swiftc`, no Xcode project. Windows are moved through the Accessibility API.
 
-- `Swappr.app/Contents/MacOS/Swappr --selftest [dir]` checks drawing, layout, hit-testing and settings. With Accessibility access it also opens two real windows, swaps, swaps back and moves them, and drags one onto the other's badge with simulated mouse events. It writes `selftest.log`.
+- `Swappr.app/Contents/MacOS/Swappr --selftest [dir]` checks drawing, layout, hit-testing and settings. With Accessibility access it also opens two real windows, swaps, swaps back and moves them, drags one onto the other's badge with simulated mouse events, swaps the last two focused windows, and records a real ⌃⌥K key press as a new shortcut. It writes `selftest.log`.
 - `... --screenshots [dir]` renders the images in `docs/mac/`.
 - GitHub Actions builds, tests and renders on every push that touches `macos/`, and keeps `Swappr.zip` as a build artifact.
 
