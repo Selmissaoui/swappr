@@ -1,5 +1,59 @@
 import AppKit
 
+// A global shortcut. mods are Carbon's flags: command 0x100, shift 0x200, option 0x800, control 0x1000. code -1 = off.
+struct Shortcut: Equatable {
+    var code: Int
+    var mods: Int
+    var label: String
+
+    static let none = Shortcut(code: -1, mods: 0, label: "")
+    static let defaultBack = Shortcut(code: 1, mods: 0x1800, label: "S")   // ⌃⌥S
+    static let defaultLast = Shortcut(code: 7, mods: 0x1800, label: "X")   // ⌃⌥X
+
+    static let fKeys: [Int: String] = [122: "F1", 120: "F2", 99: "F3", 118: "F4", 96: "F5", 97: "F6", 98: "F7", 100: "F8",
+                                       101: "F9", 109: "F10", 103: "F11", 111: "F12", 105: "F13", 107: "F14", 113: "F15",
+                                       106: "F16", 64: "F17", 79: "F18", 80: "F19", 90: "F20"]
+    static let named: [Int: String] = [49: "Space", 48: "Tab", 36: "↩", 76: "⌅", 123: "←", 124: "→", 125: "↓", 126: "↑",
+                                       115: "Home", 119: "End", 116: "PgUp", 121: "PgDn"]
+
+    var off: Bool { code < 0 }
+    var valid: Bool { !off && (mods & 0x1900 != 0 || Shortcut.fKeys[code] != nil) }
+    func same(_ o: Shortcut) -> Bool { !off && code == o.code && mods == o.mods }
+
+    var parts: [String] {
+        var p: [String] = []
+        if mods & 0x1000 != 0 { p.append("⌃") }
+        if mods & 0x800 != 0 { p.append("⌥") }
+        if mods & 0x200 != 0 { p.append("⇧") }
+        if mods & 0x100 != 0 { p.append("⌘") }
+        p.append(label)
+        return p
+    }
+
+    var name: String { off ? "" : parts.joined() }
+    var stored: String { "\(code),\(mods),\(label)" }
+
+    static func parse(_ s: String) -> Shortcut? {
+        let p = s.split(separator: ",", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard p.count == 3, let c = Int(p[0]), let m = Int(p[1]), c >= -1, c < 256 else { return nil }
+        return c < 0 ? .none : Shortcut(code: c, mods: m, label: p[2])
+    }
+
+    static func carbonMods(_ f: NSEvent.ModifierFlags) -> Int {
+        (f.contains(.control) ? 0x1000 : 0) | (f.contains(.option) ? 0x800 : 0) | (f.contains(.shift) ? 0x200 : 0) | (f.contains(.command) ? 0x100 : 0)
+    }
+
+    // What a key press means while a shortcut is being set: 0 cancel, 1 set, 2 turn off, -1 not usable (keep waiting).
+    static func decide(keyCode: Int, flags: NSEvent.ModifierFlags, chars: String?) -> (Int, Shortcut) {
+        let mods = carbonMods(flags)
+        if mods == 0 && keyCode == 53 { return (0, .none) }                      // Esc
+        if mods == 0 && (keyCode == 51 || keyCode == 117) { return (2, .none) } // Delete, forward delete
+        let label = fKeys[keyCode] ?? named[keyCode] ?? (chars ?? "").uppercased()
+        let s = Shortcut(code: keyCode, mods: mods, label: label.isEmpty ? "#\(keyCode)" : label)
+        return s.valid ? (1, s) : (-1, s)
+    }
+}
+
 // Settings live in UserDefaults. `persist = false` keeps tests and renders from touching them.
 enum Settings {
     static var persist = true
@@ -13,6 +67,8 @@ enum Settings {
     static var lipSize = 1 { didSet { save() } }       // 0 small, 1 medium, 2 large
     static var rightSide = false { didSet { save() } }
     static var badgeSize = 3 { didSet { save() } }     // 0 off (swap only from the map), 1 small, 2 medium, 3 large
+    static var keyBack = Shortcut.defaultBack { didSet { save() } }
+    static var keyLast = Shortcut.defaultLast { didSet { save() } }
 
     static var badgePoints: CGFloat { badgeSize == 1 ? 46 : (badgeSize == 2 ? 64 : 84) }
 
@@ -26,6 +82,8 @@ enum Settings {
         if let v = d.object(forKey: "size") as? Int { lipSize = min(2, max(0, v)) }
         if let v = d.object(forKey: "right") as? Bool { rightSide = v }
         if let v = d.object(forKey: "badge") as? Int { badgeSize = min(3, max(0, v)) }
+        if let v = d.string(forKey: "keyBack") { keyBack = Shortcut.parse(v) ?? .defaultBack }
+        if let v = d.string(forKey: "keyLast") { keyLast = Shortcut.parse(v) ?? .defaultLast }
     }
 
     static func save() {
@@ -37,6 +95,8 @@ enum Settings {
         d.set(lipSize, forKey: "size")
         d.set(rightSide, forKey: "right")
         d.set(badgeSize, forKey: "badge")
+        d.set(keyBack.stored, forKey: "keyBack")
+        d.set(keyLast.stored, forKey: "keyLast")
     }
 }
 

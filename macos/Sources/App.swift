@@ -15,20 +15,122 @@ enum Login {
     }
 }
 
-// ⌃⌥S, through Carbon: it needs no permission.
+// Global shortcuts through Carbon: they need no permission. Ids: 1 swap back, 2 swap the last two windows.
 final class Hotkey {
-    static var action: (() -> Void)?
-    private var ref: EventHotKeyRef?
+    static var action: ((UInt32) -> Void)?
+    private var refs: [UInt32: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
 
-    func register() {
+    func install() {
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ -> OSStatus in
-            DispatchQueue.main.async { Hotkey.action?() }
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
+            var hk = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &hk)
+            let id = hk.id
+            DispatchQueue.main.async { Hotkey.action?(id) }
             return noErr
         }, 1, &spec, nil, &handler)
-        let id = EventHotKeyID(signature: OSType(0x5357_5052), id: 1)
-        RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &ref)
+    }
+
+    // True when the shortcut is registered, or off.
+    @discardableResult
+    func register(_ id: UInt32, _ s: Shortcut) -> Bool {
+        unregister(id)
+        if s.off { return true }
+        var ref: EventHotKeyRef?
+        let hk = EventHotKeyID(signature: OSType(0x5357_5052), id: id)
+        let st = RegisterEventHotKey(UInt32(s.code), UInt32(s.mods), hk, GetApplicationEventTarget(), 0, &ref)
+        guard st == noErr, let r = ref else { return false }
+        refs[id] = r
+        return true
+    }
+
+    func unregister(_ id: UInt32) {
+        if let r = refs.removeValue(forKey: id) { UnregisterEventHotKey(r) }
+    }
+}
+
+// The windows the user focused, most recent first.
+final class FocusTracker {
+    private var recent: [AXUIElement] = []
+    private var timer: Timer?
+
+    func start() {
+        timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in self?.poll() }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self?.poll() }
+        }
+    }
+
+    func poll() {
+        guard AX.trusted, let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.2)
+        guard let v = AX.attr(ax, kAXFocusedWindowAttribute), CFGetTypeID(v) == AXUIElementGetTypeID() else { return }
+        note(v as! AXUIElement)
+    }
+
+    func note(_ w: AXUIElement) {
+        if let i = recent.firstIndex(where: { CFEqual($0, w) }) {
+            if i == 0 { return }
+            recent.remove(at: i)
+        }
+        recent.insert(w, at: 0)
+        if recent.count > 12 { recent.removeLast() }
+    }
+
+    // The focused window and the one used before it. Windows never seen focused fill in by stacking order.
+    func lastTwo(_ windows: [WinInfo]) -> (AXUIElement, AXUIElement)? {
+        var pick = recent.filter { r in windows.contains { CFEqual($0.el, r) } }
+        for w in windows where !pick.contains(where: { CFEqual($0, w.el) }) { pick.append(w.el) }
+        return pick.count >= 2 ? (pick[0], pick[1]) : nil
+    }
+}
+
+// Catches the next key combination, for setting a shortcut. The panel takes key focus meanwhile;
+// a global monitor backs it up. Result: 0 cancelled, 1 set, 2 turned off.
+final class KeyRecorder {
+    private var local: Any?
+    private var global: Any?
+    private var done: ((Int, Shortcut) -> Void)?
+    private weak var window: PanelWindow?
+    private(set) var caughtBy = ""
+    var active: Bool { done != nil }
+
+    func start(in w: PanelWindow, _ onDone: @escaping (Int, Shortcut) -> Void) {
+        stop()
+        done = onDone
+        window = w
+        w.allowKey = true
+        w.makeKey()
+        local = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            (self?.handle(e, "panel") ?? false) ? nil : e
+        }
+        global = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] e in
+            _ = self?.handle(e, "global")
+        }
+    }
+
+    @discardableResult
+    func handle(_ e: NSEvent, _ via: String) -> Bool {
+        guard let d = done else { return false }
+        let (r, s) = Shortcut.decide(keyCode: Int(e.keyCode), flags: e.modifierFlags, chars: e.charactersIgnoringModifiers)
+        if r < 0 { return true }   // not usable on its own: swallow it and keep waiting
+        caughtBy = via
+        stop()
+        d(r, s)
+        return true
+    }
+
+    func stop() {
+        if let l = local { NSEvent.removeMonitor(l) }
+        if let g = global { NSEvent.removeMonitor(g) }
+        local = nil
+        global = nil
+        done = nil
+        window?.allowKey = false
+        window = nil
     }
 }
 
@@ -160,6 +262,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panel: PanelWindow?
     let watcher = DragWatcher()
     let hotkey = Hotkey()
+    let tracker = FocusTracker()
+    let recorder = KeyRecorder()
+    var backOk = true
+    var lastOk = true
     var timer: Timer?
     var clicks: Any?
     let swapper = Swapper()
@@ -182,8 +288,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         watcher.onSwap = { [weak self] a, af, b in self?.swap(a, af, b) }
         watcher.start()
-        Hotkey.action = { [weak self] in self?.swapBack() }
-        hotkey.register()
+        Hotkey.action = { [weak self] id in if id == 1 { self?.swapBack() } else { self?.swapLastTwo() } }
+        hotkey.install()
+        registerKeys()
+        tracker.start()
 
         if !AX.trusted { AX.prompt() }
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.everySecond() }
@@ -210,8 +318,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         _ = add("Show screen map", #selector(mapAction))
         _ = add("Customize…", #selector(customizeAction))
-        let back = add("Swap back", #selector(swapBackAction), "s")
-        back.keyEquivalentModifierMask = [.control, .option]
+        func show(_ it: NSMenuItem, _ s: Shortcut, _ ok: Bool) {
+            guard ok, !s.off, s.label.count == 1 else { return }
+            it.keyEquivalent = s.label.lowercased()
+            var m: NSEvent.ModifierFlags = []
+            if s.mods & 0x1000 != 0 { m.insert(.control) }
+            if s.mods & 0x800 != 0 { m.insert(.option) }
+            if s.mods & 0x200 != 0 { m.insert(.shift) }
+            if s.mods & 0x100 != 0 { m.insert(.command) }
+            it.keyEquivalentModifierMask = m
+        }
+        let last = add("Swap last two windows", #selector(swapLastAction))
+        show(last, Settings.keyLast, lastOk)
+        let back = add("Swap back", #selector(swapBackAction))
+        show(back, Settings.keyBack, backOk)
         back.isEnabled = swapper.canUndo
         menu.addItem(.separator())
         let login = add("Open at login", #selector(loginAction))
@@ -224,6 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func mapAction() { openPanel(customize: false) }
     @objc func customizeAction() { openPanel(customize: true) }
     @objc func swapBackAction() { swapBack() }
+    @objc func swapLastAction() { swapLastTwo() }
     @objc func loginAction() { Login.set(!Login.enabled); refreshPanel() }
     @objc func quitAction() { NSApp.terminate(nil) }
 
@@ -244,6 +365,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             p.onChanged = { [weak self] in self?.applySettings() }
             p.onGrant = { AX.prompt(); AX.openSettings() }
+            p.onRecord = { [weak self] which in self?.startRecording(which) }
+            p.keyOk = { [weak self] which in (which == "back" ? self?.backOk : self?.lastOk) ?? true }
             panel = PanelWindow(painter: p)
         }
         guard let pw = panel else { return }
@@ -264,6 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func closePanel() {
         guard let pw = panel, pw.isVisible, !pw.painter.dragging else { return }
+        stopRecording()
         pw.orderOut(nil)
         lip.open = false
     }
@@ -337,6 +461,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func swap(_ a: AXUIElement, _ af: CGRect, _ b: AXUIElement) {
         swapper.swap(a, af, b)
+    }
+
+    // Swaps the focused window with the one used before it. Pressing it again puts them back.
+    func swapLastTwo() {
+        tracker.poll()
+        guard let pair = tracker.lastTwo(AX.windows()), let af = AX.frame(pair.0) else { NSSound.beep(); return }
+        swap(pair.0, af, pair.1)
+        later { [weak self] in self?.refreshPanel() }
+    }
+
+    // MARK: shortcuts
+
+    func registerKeys() {
+        backOk = hotkey.register(1, Settings.keyBack)
+        lastOk = hotkey.register(2, Settings.keyLast)
+    }
+
+    func startRecording(_ which: String) {
+        guard let pw = panel else { return }
+        stopRecording()
+        hotkey.unregister(1)   // so the current combination can be typed again
+        hotkey.unregister(2)
+        pw.painter.recording = which
+        recorder.start(in: pw) { [weak self] result, sc in
+            if result == 1 {
+                if which == "back" {
+                    Settings.keyBack = sc
+                    if sc.same(Settings.keyLast) { Settings.keyLast = .none }
+                } else {
+                    Settings.keyLast = sc
+                    if sc.same(Settings.keyBack) { Settings.keyBack = .none }
+                }
+            } else if result == 2 {
+                if which == "back" { Settings.keyBack = .none } else { Settings.keyLast = .none }
+            }
+            self?.stopRecording()
+        }
+        pw.view.needsDisplay = true
+    }
+
+    func stopRecording() {
+        guard let pw = panel, pw.painter.recording != nil else { return }
+        recorder.stop()
+        pw.painter.recording = nil
+        registerKeys()
+        pw.view.needsDisplay = true
     }
 
     func swapBack() {

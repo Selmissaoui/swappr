@@ -79,6 +79,23 @@ enum SelfTest {
         Settings.badgeSize = 3
         check(DragWatcher.enabled, "badge Large turns them on")
 
+        lines.append("shortcuts:")
+        check(Shortcut.defaultBack.name == "⌃⌥S" && Shortcut.defaultLast.name == "⌃⌥X", "defaults are ⌃⌥S and ⌃⌥X")
+        let k = Shortcut(code: 123, mods: 0x1300, label: "←")
+        check(Shortcut.parse(k.stored) == k, "a shortcut survives the settings")
+        check(Shortcut.parse("junk") == nil && Shortcut.parse(Shortcut.none.stored)?.off == true, "broken or off settings read back safely")
+        check(Shortcut.decide(keyCode: 53, flags: [], chars: nil).0 == 0, "Esc cancels")
+        check(Shortcut.decide(keyCode: 51, flags: [], chars: nil).0 == 2, "Delete turns the shortcut off")
+        check(Shortcut.decide(keyCode: 0, flags: [.shift], chars: "a").0 == -1, "⇧A alone is refused")
+        let f5 = Shortcut.decide(keyCode: 96, flags: [], chars: nil)
+        check(f5.0 == 1 && f5.1.name == "F5", "F5 alone is fine")
+        let ck = Shortcut.decide(keyCode: 40, flags: [.control, .option], chars: "k")
+        check(ck.0 == 1 && ck.1.name == "⌃⌥K", "⌃⌥K is recorded as ⌃⌥K (\(ck.1.name))")
+        let hk = Hotkey()
+        hk.install()
+        check(hk.register(9, Shortcut(code: 111, mods: 0x1A00, label: "F12")), "a global shortcut can be registered")
+        hk.unregister(9)
+
         lines.append("geometry:")
         let r = CGRect(x: 10, y: 20, width: 300, height: 200)
         check(Geo.flip(Geo.flip(r, 900), 900) == r, "coordinate flip round-trips")
@@ -136,9 +153,9 @@ enum SelfTest {
         p.customize = true
         let cs = p.size
         _ = Render.image(cs) { p.paint(CGRect(origin: .zero, size: cs)) }
-        let expected = 1 + Look.themes.count + Look.accents.count + LipArt.styles.count + 3 + 2 + 4 + 1
+        let expected = 1 + Look.themes.count + Look.accents.count + LipArt.styles.count + 3 + 2 + 4 + 2 + 1
         check(p.zones.count == expected, "every option is clickable (\(p.zones.count)/\(expected))")
-        check(cs.height > 500 && cs.height < 760, "panel height is sensible (\(Int(cs.height)))")
+        check(cs.height > 500 && cs.height < 840, "panel height is sensible (\(Int(cs.height)))")
         var changed = 0
         p.onChanged = { changed += 1 }
         func click(_ id: String) {
@@ -155,6 +172,10 @@ enum SelfTest {
         check(Settings.lipStyle == "Dot", "clicking a lip style picks it")
         click("side:1")
         check(Settings.rightSide, "clicking Right moves the lip")
+        var rec: String?
+        p.onRecord = { rec = $0 }
+        click("key:last")
+        check(rec == "last", "clicking a shortcut starts setting it")
         check(changed == 5, "each change is applied (\(changed))")
         var back = false
         p.onCustomize = { back = !$0 }
@@ -312,6 +333,52 @@ extension SelfTest {
         post(.leftMouseUp, e2); pump(0.4)
         check(got == nil, "and dropping swaps nothing")
         Settings.badgeSize = 3
+
+        // Swap the last two windows: focus A, then B, and the shortcut swaps B with A.
+        let tracker = FocusTracker()
+        AX.focus(wa.el); pump(0.6); tracker.poll()
+        AX.focus(wb.el); pump(0.6); tracker.poll()
+        let fa = AX.frame(wa.el), fb = AX.frame(wb.el)
+        let pair = tracker.lastTwo(AX.windows())
+        check(pair != nil && CFEqual(pair!.0, wb.el) && CFEqual(pair!.1, wa.el), "the focused window comes first, the one before it second")
+        if let pr = pair, let f0 = AX.frame(pr.0), CFEqual(pr.0, wb.el) {
+            sw.swap(pr.0, f0, pr.1); pump(0.4)
+            check(near(AX.frame(wa.el), fb ?? .zero) && near(AX.frame(wb.el), fa ?? .zero), "the last two windows trade places")
+            tracker.poll()
+            if let again = tracker.lastTwo(AX.windows()), let g0 = AX.frame(again.0) {
+                sw.swap(again.0, g0, again.1); pump(0.4)
+            }
+            check(near(AX.frame(wa.el), fa ?? .zero) && near(AX.frame(wb.el), fb ?? .zero), "pressing it again puts them back")
+        }
+
+        // Setting a shortcut: the panel takes key focus and catches a real ⌃⌥K.
+        Settings.theme = "Glass"
+        let painter = MapPainter()
+        painter.loadDemo()
+        painter.customize = true
+        let pw = PanelWindow(painter: painter)
+        let vf = scr.visibleFrame
+        pw.setFrameOrigin(CGPoint(x: vf.maxX - pw.frame.width - 20, y: vf.minY + 20))
+        pw.orderFrontRegardless()
+        pump(0.3)
+        let recorder = KeyRecorder()
+        var result = -1
+        var got = Shortcut.none
+        recorder.start(in: pw) { result = $0; got = $1 }
+        pump(0.3)
+        lines.append("  INFO panel is key while recording: \(pw.isKeyWindow)")
+        let src = CGEventSource(stateID: .hidSystemState)
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: src, virtualKey: 40, keyDown: down)
+            e?.flags = [.maskControl, .maskAlternate]
+            e?.post(tap: .cghidEventTap)
+            pump(0.2)
+        }
+        pump(0.4)
+        check(result == 1 && got.name == "⌃⌥K", "pressing ⌃⌥K while setting a shortcut records it (\(result), \(got.name), via \(recorder.caughtBy))")
+        check(!recorder.active && !pw.allowKey, "the recorder lets go afterwards")
+        recorder.stop()
+        pw.orderOut(nil)
     }
 }
 

@@ -39,6 +39,9 @@ final class MapPainter {
     var onCustomize: ((Bool) -> Void)?
     var onChanged: (() -> Void)?
     var onGrant: (() -> Void)?
+    var onRecord: ((String) -> Void)?
+    var recording: String?                 // "back" or "last" while a new shortcut is being typed
+    var keyOk: (String) -> Bool = { _ in true }
     var redraw: (() -> Void)?
     var loginEnabled: () -> Bool = { false }
     var setLogin: (Bool) -> Void = { _ in }
@@ -372,6 +375,45 @@ final class MapPainter {
         segments(CGRect(x: x, y: y, width: w, height: 36), ["Off", "Small", "Medium", "Large"], Settings.badgeSize, "badge") { Settings.badgeSize = $0 }
         y += 36 + 18
 
+        y = label("SHORTCUTS", y)
+        func shortcutRow(_ text: String, _ which: String, _ sc: Shortcut) {
+            let row = CGRect(x: x, y: y, width: w, height: 34)
+            let field = CGRect(x: row.maxX - 200, y: row.minY + 1, width: 200, height: 32)
+            let id = "key:\(which)"
+            zone(field, id) { [weak self] in self?.onRecord?(which) }
+            y += 34 + 8
+            if dry { return }
+            Art.text(text, Fonts.ui(14), th.text, row, .left)
+            if recording == which {
+                Art.fill(field, 9, acc.withAlphaComponent(th.dark ? 0.24 : 0.18))
+                Art.stroke(field, 9, acc, 1.5)
+                Art.text("Press keys…", Fonts.ui(13), th.text, field, .center)
+                return
+            }
+            if hotZone == id { Art.fill(field, 9, th.tile) }
+            if sc.off {
+                Art.text("Off  ·  click to set  ", Fonts.ui(12.5), th.sub, field, .right)
+                return
+            }
+            let ok = keyOk(which)
+            let warn = rgb(240, 110, 90)
+            var cx = field.maxX - 4
+            let ch = field.height - 8
+            for part in sc.parts.reversed() {
+                let tw = max(ch, Art.textWidth(part, Fonts.ui(13, .medium)) + 12)
+                let cap = CGRect(x: cx - tw, y: field.minY + 4, width: tw, height: ch)
+                Art.fill(cap.offsetBy(dx: 0, dy: 1.5), 6, th.dark ? black(0.35) : black(0.14))
+                Art.fill(cap, 6, th.dark ? th.tileHot : white(0.92))
+                Art.stroke(cap, 6, ok ? th.line : warn, ok ? 1 : 1.4)
+                Art.text(part, Fonts.ui(13, .medium), th.text, cap, .center)
+                cx -= tw + 4
+            }
+            if !ok { Art.text("in use", Fonts.ui(12.5), warn, CGRect(x: cx - 70, y: field.minY, width: 64, height: field.height), .right) }
+        }
+        shortcutRow("Swap the last two windows", "last", Settings.keyLast)
+        shortcutRow("Swap back", "back", Settings.keyBack)
+        y += 6
+
         let row = CGRect(x: x, y: y, width: w, height: 32)
         let on = loginEnabled()
         let sw = CGRect(x: row.maxX - 48, y: row.midY - 14, width: 48, height: 28)
@@ -389,7 +431,8 @@ final class MapPainter {
         y += 32 + 14
 
         if !dry {
-            Art.text("Saved as you go  ·  right-click the lip to come back here", Fonts.ui(12.5), th.sub,
+            Art.text(recording != nil ? "Press the new shortcut  ·  Esc cancels  ·  Delete turns it off"
+                                      : "Saved as you go  ·  right-click the lip to come back here", Fonts.ui(12.5), th.sub,
                      CGRect(x: x, y: y, width: w, height: 24), .center)
         }
         y += 24 + 16
@@ -483,7 +526,8 @@ final class PanelWindow: NSPanel {
         relook()
     }
 
-    override var canBecomeKey: Bool { false }
+    var allowKey = false   // true only while a shortcut is being typed
+    override var canBecomeKey: Bool { allowKey }
     override var canBecomeMain: Bool { false }
 
     func relook() {
