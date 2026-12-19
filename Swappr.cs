@@ -60,6 +60,14 @@ namespace Swappr
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr h, int id);
+        public delegate IntPtr KeyboardProc(int code, IntPtr wp, IntPtr lp);
+        [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookEx(int id, KeyboardProc proc, IntPtr hmod, uint tid);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr wp, IntPtr lp);
+        [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+        [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint type);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetKeyNameText(int lp, StringBuilder sb, int n);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
         [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr h, IntPtr dst, ref POINT pos, ref SIZE size, IntPtr src, ref POINT srcPos, int key, ref BLENDFUNCTION blend, int flags);
         [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
@@ -354,6 +362,8 @@ namespace Swappr
         public static int LipSize = 1;      // 0 small, 1 medium, 2 large
         public static bool RightSide = false;
         public static int BadgeSize = 3;    // 0 off (swap only from the map), 1 small, 2 medium, 3 large
+        public static Shortcut KeyBack = Shortcut.DefaultBack;
+        public static Shortcut KeyLast = Shortcut.DefaultLast;
 
         public static int BadgePixels { get { return BadgeSize == 1 ? 46 : (BadgeSize == 2 ? 64 : 84); } }
 
@@ -375,6 +385,8 @@ namespace Swappr
                     else if (k == "size" && int.TryParse(v, out i)) LipSize = Math.Max(0, Math.Min(2, i));
                     else if (k == "side") RightSide = v == "right";
                     else if (k == "badge" && int.TryParse(v, out i)) BadgeSize = Math.Max(0, Math.Min(3, i));
+                    else if (k == "keyBack") KeyBack = Shortcut.Parse(v, Shortcut.DefaultBack);
+                    else if (k == "keyLast") KeyLast = Shortcut.Parse(v, Shortcut.DefaultLast);
                 }
             }
             catch { }
@@ -391,9 +403,170 @@ namespace Swappr
                     "lip=" + LipStyle + Environment.NewLine +
                     "size=" + LipSize + Environment.NewLine +
                     "side=" + (RightSide ? "right" : "left") + Environment.NewLine +
-                    "badge=" + BadgeSize + Environment.NewLine);
+                    "badge=" + BadgeSize + Environment.NewLine +
+                    "keyBack=" + KeyBack + Environment.NewLine +
+                    "keyLast=" + KeyLast + Environment.NewLine);
             }
             catch { }
+        }
+    }
+
+    // A global shortcut. Mods are RegisterHotKey's flags: 1 Alt, 2 Ctrl, 4 Shift, 8 Win. Vk 0 = off.
+    struct Shortcut
+    {
+        public int Mods, Vk;
+        public Shortcut(int mods, int vk) { Mods = mods; Vk = vk; }
+
+        public static readonly Shortcut DefaultBack = new Shortcut(3, 0x53); // Ctrl+Alt+S
+        public static readonly Shortcut DefaultLast = new Shortcut(3, 0x58); // Ctrl+Alt+X
+        public static readonly Shortcut None = new Shortcut(0, 0);
+
+        public bool Off { get { return Vk == 0; } }
+        public bool Same(Shortcut o) { return !Off && Mods == o.Mods && Vk == o.Vk; }
+        public override string ToString() { return Mods + "," + Vk; }
+
+        public static Shortcut Parse(string s, Shortcut def)
+        {
+            string[] p = s.Split(',');
+            int m, v;
+            if (p.Length == 2 && int.TryParse(p[0], out m) && int.TryParse(p[1], out v) && m >= 0 && m <= 15 && v >= 0 && v <= 255) return new Shortcut(m, v);
+            return def;
+        }
+
+        public string[] Parts()
+        {
+            List<string> p = new List<string>();
+            if ((Mods & 2) != 0) p.Add("Ctrl");
+            if ((Mods & 1) != 0) p.Add("Alt");
+            if ((Mods & 4) != 0) p.Add("Shift");
+            if ((Mods & 8) != 0) p.Add("Win");
+            p.Add(KeyName(Vk));
+            return p.ToArray();
+        }
+
+        public string Name { get { return Off ? "" : string.Join("+", Parts()); } }
+
+        public static string KeyName(int vk)
+        {
+            if ((vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39)) return ((char)vk).ToString();
+            if (vk >= 0x70 && vk <= 0x87) return "F" + (vk - 0x6F);
+            if (vk >= 0x60 && vk <= 0x69) return "Num " + (vk - 0x60);
+            switch (vk)
+            {
+                case 0x20: return "Space";
+                case 0x09: return "Tab";
+                case 0x0D: return "Enter";
+                case 0x25: return "Left";
+                case 0x26: return "Up";
+                case 0x27: return "Right";
+                case 0x28: return "Down";
+                case 0x21: return "PgUp";
+                case 0x22: return "PgDn";
+                case 0x24: return "Home";
+                case 0x23: return "End";
+                case 0x2D: return "Ins";
+                case 0x2E: return "Del";
+            }
+            uint sc = Native.MapVirtualKey((uint)vk, 0);
+            StringBuilder sb = new StringBuilder(32);
+            if (sc != 0 && Native.GetKeyNameText((int)(sc << 16), sb, 32) > 0) return sb.ToString();
+            return "Key " + vk;
+        }
+
+        static bool IsFKey(int vk) { return vk >= 0x70 && vk <= 0x87; }
+
+        // A key alone is only allowed for F-keys; anything else needs Ctrl, Alt or Win.
+        public bool Valid { get { return !Off && ((Mods & 11) != 0 || IsFKey(Vk)); } }
+    }
+
+    // The windows the user activated, most recent first.
+    class FocusHistory
+    {
+        readonly List<IntPtr> recent = new List<IntPtr>();
+
+        public void Note(IntPtr h, uint myPid)
+        {
+            if (h == IntPtr.Zero || !Win.IsCandidate(h, myPid)) return;
+            recent.Remove(h);
+            recent.Insert(0, h);
+            if (recent.Count > 12) recent.RemoveAt(recent.Count - 1);
+        }
+
+        // The active window and the one used before it. Windows never seen active fill in by stacking order.
+        public bool LastTwo(uint myPid, out IntPtr a, out IntPtr b)
+        {
+            recent.RemoveAll(delegate (IntPtr h) { return !Native.IsWindow(h) || !Win.IsCandidate(h, myPid); });
+            List<IntPtr> pick = new List<IntPtr>(recent);
+            foreach (IntPtr h in Win.All(myPid)) if (!pick.Contains(h)) pick.Add(h);
+            a = pick.Count > 0 ? pick[0] : IntPtr.Zero;
+            b = pick.Count > 1 ? pick[1] : IntPtr.Zero;
+            return pick.Count >= 2;
+        }
+    }
+
+    // Catches the next key combination anywhere, for setting a shortcut. Result: 0 cancelled, 1 set, 2 turned off.
+    class KeyRecorder
+    {
+        readonly Native.KeyboardProc proc; // kept in a field so the GC never collects the hook callback
+        readonly Control ui;
+        IntPtr hook;
+        Action<int, Shortcut> done;
+
+        public KeyRecorder(Control ui) { this.ui = ui; proc = OnKey; }
+        public bool Active { get { return hook != IntPtr.Zero; } }
+
+        public bool Start(Action<int, Shortcut> onDone)
+        {
+            Stop();
+            done = onDone;
+            hook = Native.SetWindowsHookEx(13, proc, Native.GetModuleHandle(null), 0); // WH_KEYBOARD_LL
+            return hook != IntPtr.Zero;
+        }
+
+        public void Stop()
+        {
+            if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+            hook = IntPtr.Zero;
+            done = null;
+        }
+
+        static bool Down(int vk) { return (Native.GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        static bool IsModifier(int vk)
+        {
+            return vk == 0x10 || vk == 0x11 || vk == 0x12 || (vk >= 0xA0 && vk <= 0xA5) || vk == 0x5B || vk == 0x5C;
+        }
+
+        IntPtr OnKey(int code, IntPtr wp, IntPtr lp)
+        {
+            if (code >= 0 && hook != IntPtr.Zero)
+            {
+                int msg = wp.ToInt32(), vk = Marshal.ReadInt32(lp);
+                if (IsModifier(vk)) return Native.CallNextHookEx(hook, code, wp, lp);
+                if (msg == 0x100 || msg == 0x104)
+                {
+                    int mods = (Down(0x12) ? 1 : 0) | (Down(0x11) ? 2 : 0) | (Down(0x10) ? 4 : 0) | (Down(0x5B) || Down(0x5C) ? 8 : 0);
+                    Shortcut sc = new Shortcut(mods, vk);
+                    int result = -1;
+                    if (mods == 0 && vk == 0x1B) result = 0;
+                    else if (mods == 0 && (vk == 0x08 || vk == 0x2E)) result = 2;
+                    else if (sc.Valid) result = 1;
+                    if (result >= 0)
+                    {
+                        Action<int, Shortcut> d = done;
+                        bool masked = (mods & 9) != 0;
+                        ui.BeginInvoke((MethodInvoker)delegate
+                        {
+                            Stop();
+                            // A harmless key press, so releasing Win or Alt opens no Start menu or menu bar.
+                            if (masked) { Native.keybd_event(0xFF, 0, 0, UIntPtr.Zero); Native.keybd_event(0xFF, 0, 2, UIntPtr.Zero); }
+                            if (d != null) d(result, result == 1 ? sc : Shortcut.None);
+                        });
+                    }
+                }
+                return new IntPtr(1); // swallow it: the shortcut is for us, not the app in front
+            }
+            return Native.CallNextHookEx(hook, code, wp, lp);
         }
     }
 
@@ -1494,7 +1667,8 @@ namespace Swappr
             else DrawMap(g, th, acc);
 
             string hint;
-            if (SettingsView) hint = "Saved as you go  ·  right-click the lip to come back here";
+            if (SettingsView && app != null && app.Recording != null) hint = "Press the new shortcut  ·  Esc cancels  ·  Backspace turns it off";
+            else if (SettingsView) hint = "Saved as you go  ·  right-click the lip to come back here";
             else if (dragging) hint = targetItem != null ? "Drop to swap" : targetMon != null ? "Drop to move to this screen" : "Drop on a window or another screen";
             else hint = "Drag onto a window to swap  ·  onto a screen to move  ·  click to focus";
             Art.Text(g, hint, Fonts.Small, th.Sub, new RectangleF(content.X + pad, content.Bottom - footerH, content.Width - pad * 2, footerH - 6 * s), StringAlignment.Center);
@@ -1705,6 +1879,12 @@ namespace Swappr
                 delegate (int v) { Settings.BadgeSize = v; Changed(); }, th, acc);
             y += 32 * s + 18 * s;
 
+            // Global shortcuts: click one, then press the new keys
+            y = Label(g, "Shortcuts", x, y, w, th);
+            y = ShortcutRow(g, "Swap the last two windows", "last", Settings.KeyLast, x, y, w, th, acc);
+            y = ShortcutRow(g, "Swap back", "back", Settings.KeyBack, x, y, w, th, acc);
+            y += 10 * s;
+
             // Start with Windows
             RectangleF row = new RectangleF(x, y, w, 34 * s);
             if (g != null)
@@ -1722,6 +1902,52 @@ namespace Swappr
             }
             y += row.Height + 6 * s;
             return y - y0;
+        }
+
+        float ShortcutRow(Graphics g, string text, string which, Shortcut sc, float x, float y, float w, Theme th, Color acc)
+        {
+            RectangleF row = new RectangleF(x, y, w, 34 * s);
+            if (g != null)
+            {
+                string key = "key:" + which;
+                bool rec = app != null && app.Recording == which;
+                bool ok = app == null || app.KeyOk(which);
+                Art.Text(g, text, Fonts.Body, th.Text, row, StringAlignment.Near);
+                float fw = 210 * s;
+                RectangleF field = new RectangleF(row.Right - fw, row.Y + 1 * s, fw, row.Height - 2 * s);
+                if (rec)
+                {
+                    Art.Fill(g, field, 9 * s, Color.FromArgb(th.Light ? 45 : 60, acc));
+                    Art.Stroke(g, field, 9 * s, acc, 1.6f * s);
+                    Art.Text(g, "Press keys…", Fonts.Small, th.Text, field, StringAlignment.Center);
+                }
+                else
+                {
+                    if (key == hotKey) Art.Fill(g, field, 9 * s, th.Tile);
+                    if (sc.Off) Art.Text(g, "Off  ·  click to set  ", Fonts.Small, th.Sub, field, StringAlignment.Far);
+                    else
+                    {
+                        Color warn = Color.FromArgb(240, 110, 90);
+                        string[] parts = sc.Parts();
+                        float cx = field.Right - 4 * s, ch = field.Height - 8 * s;
+                        for (int i = parts.Length - 1; i >= 0; i--)
+                        {
+                            float tw = Math.Max(ch, TextRenderer.MeasureText(parts[i], Fonts.Small).Width + 8 * s);
+                            RectangleF cap = new RectangleF(cx - tw, field.Y + 4 * s, tw, ch);
+                            RectangleF under = cap;
+                            under.Offset(0, 1.5f * s);
+                            Art.Fill(g, under, 6 * s, th.Light ? Color.FromArgb(40, 0, 0, 0) : Color.FromArgb(90, 0, 0, 0));
+                            Art.Fill(g, cap, 6 * s, th.Light ? Color.FromArgb(235, 255, 255, 255) : th.TileHot);
+                            Art.Stroke(g, cap, 6 * s, ok ? th.Line : warn, (ok ? 1f : 1.4f) * s);
+                            Art.Text(g, parts[i], Fonts.Small, th.Text, cap, StringAlignment.Center);
+                            cx -= tw + 4 * s;
+                        }
+                        if (!ok) Art.Text(g, "in use", Fonts.Small, warn, new RectangleF(cx - 70 * s, field.Y, 64 * s, field.Height), StringAlignment.Far);
+                    }
+                }
+                AddZone(field, key, delegate { if (app != null) app.StartRecording(which); });
+            }
+            return y + row.Height + 6 * s;
         }
 
         void Segments(Graphics g, RectangleF r, string[] labels, int sel, string key, Action<int> pick, Theme th, Color acc)
@@ -1766,11 +1992,11 @@ namespace Swappr
 
     class HotkeyWindow : NativeWindow
     {
-        readonly Action onHotkey;
-        public HotkeyWindow(Action onHotkey) { this.onHotkey = onHotkey; CreateHandle(new CreateParams()); }
+        readonly Action<int> onHotkey;
+        public HotkeyWindow(Action<int> onHotkey) { this.onHotkey = onHotkey; CreateHandle(new CreateParams()); }
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == 0x0312) onHotkey();
+            if (m.Msg == 0x0312) onHotkey(m.WParam.ToInt32());
             base.WndProc(ref m);
         }
     }
@@ -1781,11 +2007,14 @@ namespace Swappr
         const string RunName = "Swappr";
 
         readonly Native.WinEventProc proc; // kept in a field so the GC never collects the hook callback
-        readonly IntPtr hook;
+        readonly IntPtr hook, hookFocus;
+        readonly FocusHistory focus = new FocusHistory();
+        readonly KeyRecorder recorder;
         readonly Control ui = new Control();
         readonly NotifyIcon tray = new NotifyIcon();
         readonly HotkeyWindow hotkeys;
-        readonly bool hotkeyOk;
+        public bool BackOk = true, LastOk = true;
+        public string Recording; // "back" or "last" while a new shortcut is being typed
         readonly System.Windows.Forms.Timer tick = new System.Windows.Forms.Timer();  // drag tracking
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer(); // lip / panel upkeep
         readonly List<Badge> badges = new List<Badge>();
@@ -1806,21 +2035,32 @@ namespace Swappr
 
             proc = OnWinEvent;
             hook = Native.SetWinEventHook(0x000A, 0x000B, IntPtr.Zero, proc, 0, 0, 0x0002); // MOVESIZESTART..END, skip own process
+            hookFocus = Native.SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, proc, 0, 0, 0x0002); // FOREGROUND
+            focus.Note(Native.GetForegroundWindow(), Pid);
+            recorder = new KeyRecorder(ui);
 
             tick.Interval = 30;
             tick.Tick += delegate { OnTick(); };
 
-            hotkeys = new HotkeyWindow(SwapBack);
-            hotkeyOk = Native.RegisterHotKey(hotkeys.Handle, 1, 0x0001 | 0x0002 | 0x4000, 0x53); // Ctrl+Alt+S, no repeat
+            hotkeys = new HotkeyWindow(delegate (int id) { if (id == 1) SwapBack(); else if (id == 2) SwapLastTwo(); });
+            RegisterKeys();
 
             MigrateAutostart();
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Customize…", null, delegate { OpenSettings(); });
-            menu.Items.Add("Swap back" + (hotkeyOk ? "   Ctrl+Alt+S" : ""), null, delegate { SwapBack(); });
+            ToolStripMenuItem last = new ToolStripMenuItem("Swap last two windows", null, delegate { SwapLastTwo(); });
+            ToolStripMenuItem back = new ToolStripMenuItem("Swap back", null, delegate { SwapBack(); });
+            menu.Items.Add(last);
+            menu.Items.Add(back);
             ToolStripMenuItem auto = new ToolStripMenuItem("Start with Windows");
             auto.Checked = IsAutostart();
             auto.Click += delegate { SetAutostart(!auto.Checked); auto.Checked = IsAutostart(); };
-            menu.Opening += delegate { auto.Checked = IsAutostart(); };
+            menu.Opening += delegate
+            {
+                auto.Checked = IsAutostart();
+                last.ShortcutKeyDisplayString = LastOk ? Settings.KeyLast.Name : "";
+                back.ShortcutKeyDisplayString = BackOk ? Settings.KeyBack.Name : "";
+            };
             menu.Items.Add(auto);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { Quit(); });
@@ -1844,7 +2084,7 @@ namespace Swappr
             if (!quiet)
                 tray.ShowBalloonTip(4000, "Swappr is running",
                     "Click the lip on the screen edge for the map, right-click it to customize." +
-                    (hotkeyOk ? " Ctrl+Alt+S swaps back." : ""), ToolTipIcon.None);
+                    (LastOk && !Settings.KeyLast.Off ? " " + Settings.KeyLast.Name + " swaps your last two windows." : ""), ToolTipIcon.None);
         }
 
         // ---------- the lip and the panel ----------
@@ -1875,6 +2115,7 @@ namespace Swappr
 
         void ClosePanel()
         {
+            StopRecording();
             if (panel.Visible) panel.Hide();
             if (lip.Open) lip.SetOpen(false);
         }
@@ -1992,6 +2233,7 @@ namespace Swappr
         void OnWinEvent(IntPtr h, uint ev, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
         {
             if (idObject != 0 || hwnd == IntPtr.Zero) return;
+            if (ev == 0x0003) { focus.Note(hwnd, Pid); return; }
             if (ev == 0x000A) BeginDrag(hwnd);
             else if (ev == 0x000B) EndDrag(hwnd);
         }
@@ -2080,6 +2322,62 @@ namespace Swappr
             refreshIn = 4;
         }
 
+        // Swaps the active window with the one used before it. Pressing it again puts them back.
+        public void SwapLastTwo()
+        {
+            IntPtr a, b;
+            if (!focus.LastTwo(Pid, out a, out b)) return;
+            DoSwap(a, Win.Capture(a), b);
+            refreshIn = 4;
+        }
+
+        // ---------- shortcuts ----------
+
+        public void RegisterKeys()
+        {
+            Native.UnregisterHotKey(hotkeys.Handle, 1);
+            Native.UnregisterHotKey(hotkeys.Handle, 2);
+            Shortcut kb = Settings.KeyBack, kl = Settings.KeyLast;
+            BackOk = kb.Off || Native.RegisterHotKey(hotkeys.Handle, 1, (uint)kb.Mods | 0x4000, (uint)kb.Vk);
+            LastOk = kl.Off || Native.RegisterHotKey(hotkeys.Handle, 2, (uint)kl.Mods | 0x4000, (uint)kl.Vk);
+        }
+
+        public bool KeyOk(string which) { return which == "back" ? BackOk : LastOk; }
+
+        public void StartRecording(string which)
+        {
+            StopRecording();
+            Native.UnregisterHotKey(hotkeys.Handle, 1); // so the current combination can be typed again
+            Native.UnregisterHotKey(hotkeys.Handle, 2);
+            Recording = which;
+            bool ok = recorder.Start(delegate (int result, Shortcut sc)
+            {
+                if (result == 1)
+                {
+                    if (which == "back") { Settings.KeyBack = sc; if (sc.Same(Settings.KeyLast)) Settings.KeyLast = Shortcut.None; }
+                    else { Settings.KeyLast = sc; if (sc.Same(Settings.KeyBack)) Settings.KeyBack = Shortcut.None; }
+                }
+                else if (result == 2)
+                {
+                    if (which == "back") Settings.KeyBack = Shortcut.None; else Settings.KeyLast = Shortcut.None;
+                }
+                if (result != 0) Settings.Save();
+                Log.Write("shortcut " + which + ": " + (result == 0 ? "unchanged" : result == 2 ? "off" : sc.Name));
+                StopRecording();
+            });
+            if (!ok) { Recording = null; RegisterKeys(); }
+            if (panel.Visible) panel.Redraw();
+        }
+
+        public void StopRecording()
+        {
+            if (Recording == null) return;
+            recorder.Stop();
+            Recording = null;
+            RegisterKeys();
+            if (panel.Visible) panel.Redraw();
+        }
+
         void CloseBadges()
         {
             foreach (Badge b in badges) { b.Close(); b.Dispose(); }
@@ -2124,8 +2422,11 @@ namespace Swappr
             CloseBadges();
             ClosePanel();
             watch.Stop();
+            recorder.Stop();
             Native.UnhookWinEvent(hook);
-            if (hotkeyOk) Native.UnregisterHotKey(hotkeys.Handle, 1);
+            Native.UnhookWinEvent(hookFocus);
+            Native.UnregisterHotKey(hotkeys.Handle, 1);
+            Native.UnregisterHotKey(hotkeys.Handle, 2);
             hotkeys.DestroyHandle();
             tray.Visible = false;
             tray.Dispose();
@@ -2651,7 +2952,7 @@ namespace Swappr
             map.SettingsView = true;
             map.Reload();
             using (Bitmap b = map.RenderBitmap()) { }
-            int expected = Look.Themes.Length + Look.Accents.Length + LipArt.Styles.Length + 3 + 2 + 4 + 1 + 1;
+            int expected = Look.Themes.Length + Look.Accents.Length + LipArt.Styles.Length + 3 + 2 + 4 + 2 + 1 + 1;
             Check(map.ZoneCount == expected, "customize view has every option clickable (" + map.ZoneCount + "/" + expected + ")");
             map.Dispose();
         }
@@ -2752,6 +3053,84 @@ namespace Swappr
             log.AppendLine("previews written: preview-map.png, preview-customize.png, preview-lips.png");
         }
 
+        static void ShortcutCase()
+        {
+            log.AppendLine("shortcuts");
+            Check(Shortcut.DefaultBack.Name == "Ctrl+Alt+S", "swap back defaults to Ctrl+Alt+S (" + Shortcut.DefaultBack.Name + ")");
+            Check(Shortcut.DefaultLast.Name == "Ctrl+Alt+X", "swap last two defaults to Ctrl+Alt+X (" + Shortcut.DefaultLast.Name + ")");
+            Check(new Shortcut(12, 0x25).Name == "Shift+Win+Left", "names read naturally (" + new Shortcut(12, 0x25).Name + ")");
+            Shortcut p = Shortcut.Parse(new Shortcut(6, 0x75).ToString(), Shortcut.None);
+            Check(p.Mods == 6 && p.Vk == 0x75, "a shortcut survives the settings file");
+            Check(Shortcut.Parse("nonsense", Shortcut.DefaultBack).Same(Shortcut.DefaultBack), "a broken setting falls back to the default");
+            Check(!new Shortcut(4, 0x41).Valid && new Shortcut(0, 0x74).Valid && new Shortcut(2, 0x41).Valid, "Shift+letter is refused, F-keys alone and Ctrl+letter are fine");
+
+            HotkeyWindow hw = new HotkeyWindow(delegate (int id) { });
+            bool reg = Native.RegisterHotKey(hw.Handle, 7, 2 | 4 | 1 | 0x4000, 0x87); // Ctrl+Alt+Shift+F24, surely free
+            Check(reg, "a global shortcut can be registered");
+            Native.UnregisterHotKey(hw.Handle, 7);
+            hw.DestroyHandle();
+
+            // Record a shortcut through the real keyboard hook. F13 alone: no app reacts to it if it leaked.
+            using (Control ui = new Control())
+            {
+                IntPtr force = ui.Handle;
+                KeyRecorder rec = new KeyRecorder(ui);
+                int result = -1;
+                Shortcut got = Shortcut.None;
+                bool started = rec.Start(delegate (int r, Shortcut sc) { result = r; got = sc; });
+                Check(started, "the key recorder starts");
+                Native.keybd_event(0x7C, 0, 0, UIntPtr.Zero);
+                Native.keybd_event(0x7C, 0, 2, UIntPtr.Zero);
+                Settle();
+                Check(result == 1 && got.Vk == 0x7C && got.Mods == 0, "pressing a key records it (" + result + ", " + got.Name + ")");
+                Check(!rec.Active, "the recorder lets go of the keyboard afterwards");
+                rec.Stop();
+            }
+        }
+
+        static void LastTwoCase(Screen sc)
+        {
+            log.AppendLine("swap the last two windows on " + sc.DeviceName);
+            Rectangle w = sc.WorkingArea;
+            uint me = (uint)Process.GetCurrentProcess().Id;
+            // Taskbar windows, so they count as app windows like any other.
+            TestForm f1 = new TestForm("last-two test 1"), f2 = new TestForm("last-two test 2");
+            f1.ShowInTaskbar = f2.ShowInTaskbar = true;
+            f1.Bounds = Box(w, 0.05f, 0.05f, 0.9f, 0.4f);
+            f2.Bounds = Box(w, 0.1f, 0.5f, 0.6f, 0.45f);
+            f1.Show(); f2.Show();
+            Settle();
+            FocusHistory h = new FocusHistory();
+            // The test windows belong to this process, which the app skips, so pass another pid.
+            h.Note(f1.Handle, 0);
+            h.Note(f2.Handle, 0);
+            IntPtr a, b;
+            bool found = h.LastTwo(0, out a, out b);
+            bool ours = a == f2.Handle && b == f1.Handle;
+            Check(found && ours, "the most recent window comes first, the one before it second");
+            if (ours) // never move anything but the test windows
+            {
+                Slot s1 = Win.Capture(f1.Handle), s2 = Win.Capture(f2.Handle);
+                Win.Swap(a, Win.Capture(a), b);
+                Settle();
+                Check(Near(Win.Capture(f1.Handle).Frame, s2.Frame) && Near(Win.Capture(f2.Handle).Frame, s1.Frame), "the two trade places");
+                found = h.LastTwo(0, out a, out b);
+                Check(a == f2.Handle && b == f1.Handle, "the same pair is picked again");
+                if (a == f2.Handle && b == f1.Handle)
+                {
+                    Win.Swap(a, Win.Capture(a), b);
+                    Settle();
+                    Check(Near(Win.Capture(f1.Handle).Frame, s1.Frame) && Near(Win.Capture(f2.Handle).Frame, s2.Frame), "pressing it again puts them back");
+                }
+            }
+            f2.Close(); f2.Dispose();
+            Settle();
+            h.LastTwo(0, out a, out b);
+            Check(a == f1.Handle, "a closed window drops out of the history");
+            f1.Close(); f1.Dispose();
+            Settle();
+        }
+
         public static int Run(string dir)
         {
             try
@@ -2767,6 +3146,7 @@ namespace Swappr
 
                 LipCase();
                 MapCase();
+                ShortcutCase();
                 Previews(dir);
 
                 if (side == null) { log.AppendLine("no non-primary monitor: window tests skipped"); fails++; }
@@ -2776,6 +3156,7 @@ namespace Swappr
                     GlassCase(side);
                     BadgeCase(side);
                     if (other != null) BadgeCase(other);
+                    LastTwoCase(side);
                     Case("case 1: same monitor, normal <-> maximized", Box(w, 0.05f, 0.05f, 0.9f, 0.4f), false, Box(w, 0.1f, 0.55f, 0.8f, 0.4f), true);
                     Case("case 2: same monitor, two normal halves", Box(w, 0f, 0f, 1f, 0.5f), false, Box(w, 0f, 0.5f, 1f, 0.5f), false);
                     if (other != null)
