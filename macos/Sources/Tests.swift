@@ -363,8 +363,8 @@ extension SelfTest {
         pump(0.3)
         let recorder = KeyRecorder()
         var result = -1
-        var got = Shortcut.none
-        recorder.start(in: pw) { result = $0; got = $1 }
+        var recorded = Shortcut.none
+        recorder.start(in: pw) { result = $0; recorded = $1 }
         pump(0.3)
         lines.append("  INFO panel is key while recording: \(pw.isKeyWindow)")
         let src = CGEventSource(stateID: .hidSystemState)
@@ -375,7 +375,7 @@ extension SelfTest {
             pump(0.2)
         }
         pump(0.4)
-        check(result == 1 && got.name == "⌃⌥K", "pressing ⌃⌥K while setting a shortcut records it (\(result), \(got.name), via \(recorder.caughtBy))")
+        check(result == 1 && recorded.name == "⌃⌥K", "pressing ⌃⌥K while setting a shortcut records it (\(result), \(recorded.name), via \(recorder.caughtBy))")
         check(!recorder.active && !pw.allowKey, "the recorder lets go afterwards")
         recorder.stop()
         pw.orderOut(nil)
