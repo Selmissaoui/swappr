@@ -1199,17 +1199,100 @@ namespace Swappr
                 }
             }
         }
+
+        public static float LipHeight(string st, float k, float t)
+        {
+            switch (st)
+            {
+                case "Island": return L(60, 86, t) * k;
+                case "Dot": return L(10, 15, t) * k;
+                case "Tab": return L(44, 54, t) * k;
+                case "Line": return L(80, 98, t) * k;
+                default: return L(56, 70, t) * k;
+            }
+        }
+
+        public static float ButtonHeight(string st, float k, float t)
+        {
+            switch (st)
+            {
+                case "Island": return L(15, 22, t) * k;
+                case "Dot": return L(10, 15, t) * k;
+                case "Tab": return L(20, 25, t) * k;
+                default: return L(18, 23, t) * k;
+            }
+        }
+
+        public const float ButtonGap = 5;
+
+        // The centre of the button for a lip centred on cy: it always sits just above the lip, also while that grows.
+        public static float ButtonCenter(string st, float cy, float k, float t, float bt)
+        {
+            return cy - LipHeight(st, k, t) / 2 - ButtonGap * k - ButtonHeight(st, k, bt) / 2;
+        }
+
+        // The swap button above the lip: a short piece of the same style, exactly as thick as the lip.
+        public static void DrawButton(Graphics g, string st, bool right, float edge, float cy, float k, float t, Theme th, Color acc)
+        {
+            float dir = right ? -1 : 1;
+            Color glassFill = th.Light ? Color.FromArgb(225, 250, 250, 253) : Color.FromArgb(220, 28, 28, 38);
+            Color glassLine = th.Light ? Color.FromArgb(40, 0, 0, 0) : Color.FromArgb(70, 255, 255, 255);
+
+            if (st == "Island")
+            {
+                float w = L(15, 22, t) * k, gap = L(3, 4, t) * k;
+                RectangleF r = new RectangleF(right ? edge - gap - w : edge + gap, cy - w / 2, w, w);
+                Art.Fill(g, r, w / 2, Color.FromArgb(250, 12, 12, 16));
+                Art.Stroke(g, r, w / 2, t > 0.01f ? Look.Mix(Color.FromArgb(70, 70, 80), acc, t) : Color.FromArgb(46, 255, 255, 255), 1f);
+                Art.Arrows(g, r.X, r.Y, w, Color.FromArgb((int)L(150, 240, t), 255, 255, 255));
+            }
+            else if (st == "Dot")
+            {
+                float d = L(10, 15, t) * k, cx = edge + dir * (5 * k + d / 2);
+                RectangleF r = new RectangleF(cx - d / 2, cy - d / 2, d, d);
+                Art.Fill(g, r, d / 2, Look.Mix(th.Light ? Color.FromArgb(250, 250, 253) : Color.FromArgb(28, 28, 38), acc, t));
+                Art.Stroke(g, r, d / 2, acc, Math.Max(1f, 1.4f * k));
+            }
+            else if (st == "Tab")
+            {
+                float w = L(12, 16, t) * k, h = ButtonHeight(st, k, t), rad = 7 * k;
+                RectangleF r = right ? new RectangleF(edge - w, cy - h / 2, w + rad, h) : new RectangleF(edge - rad, cy - h / 2, w + rad, h);
+                Art.Fill(g, r, rad, glassFill);
+                Art.Stroke(g, r, rad, glassLine, 1f);
+                float cx = edge + dir * w / 2;
+                Art.Arrows(g, cx - w / 2, cy - w / 2, w, Look.Mix(th.Light ? Color.FromArgb(110, 110, 125) : Color.FromArgb(170, 170, 185), acc, t));
+            }
+            else
+            {
+                bool line = st == "Line";
+                float w = (line ? L(3, 4.5f, t) : L(5, 9, t)) * k, h = ButtonHeight(st, k, t);
+                RectangleF r = new RectangleF(edge - w, cy - h / 2, w * 2, h);
+                if (line && t > 0.01f)
+                {
+                    RectangleF gl = r;
+                    gl.Inflate(3.5f * k, 2 * k);
+                    Art.Fill(g, gl, gl.Width / 2, Color.FromArgb((int)(70 * t), acc));
+                }
+                Art.Fill(g, r, w, line ? Color.FromArgb((int)L(190, 255, t), acc) : (t > 0.01f ? Color.FromArgb((int)L(220, 255, t), Look.Mix(glassFill, acc, t)) : glassFill));
+                if (!line) Art.Stroke(g, r, w, glassLine, 1f);
+            }
+        }
     }
 
     // The small handle on the edge of the main screen. Drag it up/down; click to open the map; right-click to customize.
+    // The short button just above it swaps the last swapped pair again.
     class Lip : LayerWindow
     {
         readonly App app;
         readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer();
         float k, t, target;
+        float bt, btarget;           // the swap button's own hover animation
+        int extra;                   // height the button adds on top of the lip
         bool hover, down, dragging;
+        bool overButton, buttonDown;
         int downY, downTop;
         public bool Open;
+        public Action SwapClicked;
 
         public Lip(App app)
         {
@@ -1225,27 +1308,54 @@ namespace Swappr
             k = Win.Scale(p.Bounds) * Look.SizeFactor;
             SizeF max = LipArt.MaxSize(Settings.LipStyle, k);
             float margin = 7 * k;
+            extra = (int)Math.Ceiling(LipArt.ButtonHeight(Settings.LipStyle, k, 1f));
             int w = (int)Math.Ceiling(max.Width + margin), h = (int)Math.Ceiling(max.Height + 2 * margin);
             Rectangle wa = p.WorkingArea;
             int x = Settings.RightSide ? p.Bounds.Right - w : p.Bounds.Left;
-            int y = wa.Top + (int)Math.Round((wa.Height - h) * Settings.LipY);
-            Bounds = new Rectangle(x, y, w, h);
+            // LipY places the lip itself; the button goes on top, and the pair stays on the screen.
+            int y = Math.Max(wa.Top + extra, wa.Top + (int)Math.Round((wa.Height - h) * Settings.LipY));
+            Bounds = new Rectangle(x, y - extra, w, h + extra);
             Redraw();
         }
+
+        // A closed lip must not animate: drawing it would ask for a window that is gone.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) anim.Dispose();
+            base.Dispose(disposing);
+        }
+
+        // The lip without its button, on the screen.
+        public Rectangle LipRect()
+        {
+            Rectangle r = ScreenRect();
+            return new Rectangle(r.X, r.Y + extra, r.Width, r.Height - extra);
+        }
+
+        // The button, in this window's own coordinates.
+        public Rectangle ButtonRect
+        {
+            get { return new Rectangle(0, 0, Width, (int)(LipCenter - LipArt.LipHeight(Settings.LipStyle, k, t) / 2 - LipArt.ButtonGap * k / 2)); }
+        }
+
+        float LipCenter { get { return extra + (Height - extra) / 2f; } }
 
         public void SetOpen(bool v) { Open = v; Kick(); }
 
         void Kick()
         {
-            target = hover || Open || dragging || down ? 1f : 0f;
-            if (!anim.Enabled) anim.Start();
+            target = (hover && !overButton && !buttonDown) || Open || dragging || down ? 1f : 0f;
+            btarget = buttonDown || (hover && overButton && !down) ? 1f : 0f;
+            if (!anim.Enabled && !IsDisposed && !Disposing) anim.Start();
         }
+
+        static float Ease(float v, float to) { return Math.Abs(to - v) < 0.02f ? to : v + (to - v) * 0.3f; }
 
         void Step()
         {
-            float d = target - t;
-            if (Math.Abs(d) < 0.02f) { t = target; anim.Stop(); }
-            else t += d * 0.3f;
+            t = Ease(t, target);
+            bt = Ease(bt, btarget);
+            if (t == target && bt == btarget) anim.Stop();
             Redraw();
         }
 
@@ -1253,15 +1363,26 @@ namespace Swappr
         {
             // Almost invisible fill: makes the whole small window clickable, not just the shape.
             using (SolidBrush b = new SolidBrush(Color.FromArgb(1, 0, 0, 0))) g.FillRectangle(b, 0, 0, sz.Width, sz.Height);
-            LipArt.Draw(g, Settings.LipStyle, Settings.RightSide, Settings.RightSide ? sz.Width : 0, sz.Height / 2f, k, t, Open, Look.Cur, Look.Acc);
+            LipArt.Draw(g, Settings.LipStyle, Settings.RightSide, Settings.RightSide ? sz.Width : 0, LipCenter, k, t, Open, Look.Cur, Look.Acc);
+            LipArt.DrawButton(g, Settings.LipStyle, Settings.RightSide, Settings.RightSide ? sz.Width : 0, LipArt.ButtonCenter(Settings.LipStyle, LipCenter, k, t, bt), k, bt, Look.Cur, Look.Acc);
         }
 
-        protected override void OnMouseEnter(EventArgs e) { hover = true; Kick(); base.OnMouseEnter(e); }
-        protected override void OnMouseLeave(EventArgs e) { hover = false; Kick(); base.OnMouseLeave(e); }
+        void Hover(bool inside, Point p)
+        {
+            bool over = inside && ButtonRect.Contains(p);
+            if (inside == hover && over == overButton) return;
+            hover = inside;
+            overButton = over;
+            Kick();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { Hover(true, PointToClient(Cursor.Position)); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { Hover(false, Point.Empty); base.OnMouseLeave(e); }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left) { down = true; dragging = false; downY = Cursor.Position.Y; downTop = Top; }
+            if (e.Button == MouseButtons.Left && ButtonRect.Contains(e.Location)) { buttonDown = true; Kick(); }
+            else if (e.Button == MouseButtons.Left) { down = true; dragging = false; downY = Cursor.Position.Y; downTop = Top; }
             base.OnMouseDown(e);
         }
 
@@ -1275,17 +1396,25 @@ namespace Swappr
                 {
                     Rectangle w = Screen.PrimaryScreen.WorkingArea;
                     int top = Math.Max(w.Top, Math.Min(w.Bottom - Height, downTop + dy));
-                    Settings.LipY = w.Height > Height ? (float)(top - w.Top) / (w.Height - Height) : 0f;
+                    int room = w.Height - (Height - extra);
+                    Settings.LipY = room > 0 ? (float)(top + extra - w.Top) / room : 0f;
                     Top = top;
                     if (app != null) app.LipMoved();
                 }
             }
+            else Hover(ClientRectangle.Contains(e.Location), e.Location);
             base.OnMouseMove(e);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
         {
-            if (e.Button == MouseButtons.Left && down)
+            if (e.Button == MouseButtons.Left && buttonDown)
+            {
+                buttonDown = false;
+                if (ButtonRect.Contains(e.Location) && SwapClicked != null) SwapClicked();
+                Kick();
+            }
+            else if (e.Button == MouseButtons.Left && down)
             {
                 down = false;
                 if (dragging) { dragging = false; Settings.Save(); }
@@ -2072,6 +2201,7 @@ namespace Swappr
             tray.Visible = true;
 
             lip = new Lip(this);
+            lip.SwapClicked = SwapBack;
             lip.Relayout();
             lip.ShowQuiet();
             panel = new MapPanel(this);
@@ -2144,7 +2274,7 @@ namespace Swappr
             int off = panel.Off, cw = panel.Width - 2 * off, ch = panel.Height - 2 * off;
             int gap = lip.Width + (int)(10 * s);
             int x = Settings.RightSide ? p.Bounds.Right - gap - cw - off : p.Bounds.Left + gap - off;
-            Rectangle l = lip.ScreenRect();
+            Rectangle l = lip.LipRect();
             int cy = l.Top + l.Height / 2 - ch / 2;
             cy = Math.Max(w.Top + (int)(10 * s), Math.Min(w.Bottom - ch - (int)(10 * s), cy));
             panel.Location = new Point(x, cy - off);
@@ -2443,7 +2573,11 @@ namespace Swappr
             Application.EnableVisualStyles();
 
             if (args.Length > 0 && args[0] == "--selftest")
+            {
+                // Errors go to selftest.log as a crash instead of popping up a dialog.
+                Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                 return SelfTest.Run(Application.StartupPath);
+            }
             if (args.Length > 0 && args[0] == "--screenshots")
                 return Shots.Run(args.Length > 1 ? args[1] : Path.Combine(Application.StartupPath, "docs"));
 
@@ -2916,6 +3050,14 @@ namespace Swappr
             Settle();
         }
 
+        // A left click sent straight to one of our own windows; the real mouse stays put.
+        static void Click(Form f, int x, int y)
+        {
+            IntPtr at = new IntPtr((y << 16) | x), res;
+            Native.SendMessageTimeout(f.Handle, 0x0201, new IntPtr(1), at, 0, 500, out res);
+            Native.SendMessageTimeout(f.Handle, 0x0202, IntPtr.Zero, at, 0, 500, out res);
+        }
+
         static void LipCase()
         {
             foreach (string style in LipArt.Styles)
@@ -2933,6 +3075,13 @@ namespace Swappr
                 Check(r.Left == p.Left && r.Width > 0 && r.Width < 50, "lip hugs the left edge " + r);
                 Check(r.Top >= w.Top && r.Bottom <= w.Bottom, "lip inside the main screen's work area");
                 Check((Native.GetWindowLong(lip.Handle, -20) & 0x80008) == 0x80008, "lip is layered and topmost");
+                int clicks = 0;
+                lip.SwapClicked = delegate { clicks++; };
+                Rectangle br = lip.ButtonRect;
+                Click(lip, br.Width / 2, br.Height / 2);
+                Check(clicks == 1, "clicking the button above the lip swaps");
+                Click(lip, br.Width / 2, br.Bottom + (r.Height - br.Height) / 2);
+                Check(clicks == 1, "clicking the lip itself does not");
                 lip.Close(); lip.Dispose();
                 Settle();
             }
@@ -3010,7 +3159,7 @@ namespace Swappr
         {
             string[] themes = { "Glass", "Frost", "Obsidian" };
             float k = 1.6f;
-            int cw = 64, chh = 190, cols = LipArt.Styles.Length * 3;
+            int cw = 64, chh = 260, cols = LipArt.Styles.Length * 3;
             using (Bitmap sheet = Backdrop(cw * cols, chh * themes.Length))
             using (Graphics g = Graphics.FromImage(sheet))
             using (Font f = new Font("Segoe UI", 10f, FontStyle.Regular, GraphicsUnit.Pixel))
@@ -3027,6 +3176,7 @@ namespace Swappr
                             Region old = g.Clip;
                             g.SetClip(cell, CombineMode.Intersect);
                             LipArt.Draw(g, LipArt.Styles[si], false, cell.X, cell.Y + chh / 2f, k, st == 0 ? 0f : 1f, st == 2, Look.Cur, Look.Accents[si]);
+                            LipArt.DrawButton(g, LipArt.Styles[si], false, cell.X, LipArt.ButtonCenter(LipArt.Styles[si], cell.Y + chh / 2f, k, st == 0 ? 0f : 1f, st == 1 ? 1f : 0f), k, st == 1 ? 1f : 0f, Look.Cur, Look.Accents[si]);
                             g.Clip = old;
                             string label = (st == 0 ? "idle " : st == 1 ? "hover " : "open ") + LipArt.Styles[si];
                             Art.Text(g, label, f, Color.White, new RectangleF(cell.X + 2, cell.Bottom - 18, cell.Width - 2, 16), StringAlignment.Near);

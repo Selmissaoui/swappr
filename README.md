@@ -40,7 +40,7 @@ A small handle sits on the edge of your main screen, a bit like a phone's dynami
 
 ### 4. Swap back
 
-Changed your mind? `Ctrl+Alt+S` (`⌃⌥S` on a Mac), the ↺ button on the map, or a double-click on the tray icon puts the last pair back.
+Changed your mind? `Ctrl+Alt+S` (`⌃⌥S` on a Mac), the ↺ button on the map, or a double-click on the tray icon puts the last pair back. On Windows there is also a small button just above the lip that does the same.
 
 Both shortcuts can be changed in Customize: click one and press the keys you want. Esc cancels, Backspace (Delete on a Mac) turns it off. If another app already uses a combination, Swappr marks it "in use".
 
